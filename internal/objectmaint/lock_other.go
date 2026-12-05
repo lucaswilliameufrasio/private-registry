@@ -12,4 +12,8 @@ func AcquireInstanceLock(string) (*InstanceLock, error) {
 	return nil, errors.New("the registry server is supported on Linux only")
 }
 
+func acquireSourceFileLock(dataDir string, _ bool) (*InstanceLock, error) {
+	return AcquireInstanceLock(dataDir)
+}
+
 func (l *InstanceLock) Release() error { return nil }

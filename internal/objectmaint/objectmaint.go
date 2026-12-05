@@ -19,12 +19,16 @@ import (
 // KnownSchemaVersion is the newest schema whose object references this
 // package knows. A newer schema may reference objects from tables listed
 // nowhere here, so collection refuses to run against it.
-const KnownSchemaVersion = 47
+const KnownSchemaVersion = 51 // v50 and v51 add no stored object references.
 
-// referenceQueries list every column that can name a stored object. Rows are
-// counted whatever their state: an object referenced by an expired upload or a
-// rejected review is kept, which wastes space but never loses data.
+// A storing reservation has no verified object. An interrupted PUT may leave
+// an orphan, which is eligible for offline collection after the usual grace.
+const hexReferenceQuery = `SELECT workspace_id, tarball_sha256 FROM registry_hex_releases WHERE status <> 'storing'`
+
+// referenceQueries list stored object references, including rejected reviews
+// and expired uploads that retain their references.
 var referenceQueries = []string{
+	hexReferenceQuery,
 	`SELECT workspace_id, sha256 FROM registry_generic_artifact_files`,
 	`SELECT workspace_id, object_sha256 FROM registry_generic_upload_sessions WHERE object_sha256 IS NOT NULL`,
 	`SELECT workspace_id, expected_sha256 FROM registry_generic_upload_sessions`,
@@ -48,6 +52,7 @@ var referenceQueries = []string{
 // is published, and uploads whose object the registry already verified. This
 // is what a backup has to contain.
 var requiredQueries = []string{
+	hexReferenceQuery,
 	`SELECT workspace_id, sha256 FROM registry_generic_artifact_files`,
 	`SELECT workspace_id, object_sha256 FROM registry_generic_upload_sessions WHERE object_sha256 IS NOT NULL AND status IN ('uploaded', 'published')`,
 	`SELECT workspace_id, zip_sha256 FROM registry_go_module_versions`,
@@ -95,11 +100,15 @@ func ReferencedObjectsTx(ctx context.Context, tx *sql.Tx) (map[storage.ObjectKey
 }
 
 func collectReferences(ctx context.Context, tx *sql.Tx, queries []string) (map[storage.ObjectKey]struct{}, error) {
-	if err := requireKnownSchema(ctx, tx); err != nil {
+	version, err := requireKnownSchema(ctx, tx)
+	if err != nil {
 		return nil, err
 	}
 	referenced := make(map[storage.ObjectKey]struct{})
 	for _, query := range queries {
+		if version < 48 && query == hexReferenceQuery {
+			continue
+		}
 		rows, err := tx.QueryContext(ctx, query)
 		if err != nil {
 			return nil, errors.New("object references could not be read")
@@ -139,8 +148,9 @@ type CollectionReport struct {
 }
 
 // Collect deletes stored objects that no table references and that are older
-// than grace. With apply false it only reports. The grace period covers clock
-// skew and objects written just before serve stopped.
+// than grace. With apply false it only reports. The caller must hold the
+// offline instance and source locks, plus the durable PostgreSQL reservation
+// when applying. The grace period covers clock skew and recent writes.
 func Collect(ctx context.Context, db *sql.DB, driver config.DatabaseDriver, store storage.Driver, now time.Time, grace time.Duration, apply bool) (CollectionReport, error) {
 	if grace < time.Hour {
 		return CollectionReport{}, errors.New("object collection grace must be at least one hour")
@@ -151,11 +161,14 @@ func Collect(ctx context.Context, db *sql.DB, driver config.DatabaseDriver, stor
 	}
 	referenced, err := ReferencedObjects(ctx, db, driver)
 	if err != nil {
-		return CollectionReport{}, err
+		return CollectionReport{}, errors.Join(err, context.Cause(ctx))
 	}
 	var report CollectionReport
 	cutoff := now.Add(-grace)
 	err = walker.Walk(ctx, func(object storage.ListedObject) error {
+		if err := context.Cause(ctx); err != nil {
+			return err
+		}
 		report.Scanned++
 		if _, keep := referenced[object.Key]; keep {
 			report.Referenced++
@@ -174,13 +187,16 @@ func Collect(ctx context.Context, db *sql.DB, driver config.DatabaseDriver, stor
 			if len(report.FirstFailures) < 10 {
 				report.FirstFailures = append(report.FirstFailures, object.Key.WorkspaceID+"/"+object.Key.SHA256)
 			}
-			return nil
+			return context.Cause(ctx)
 		}
 		report.Deleted++
 		report.DeletedBytes += object.Size
 		return nil
 	})
 	if err != nil {
+		return report, err
+	}
+	if err := context.Cause(ctx); err != nil {
 		return report, err
 	}
 	if len(report.FirstFailures) > 0 {
@@ -226,10 +242,10 @@ func Copy(ctx context.Context, source, destination storage.Driver, maxObjectByte
 	return report, err
 }
 
-func requireKnownSchema(ctx context.Context, tx *sql.Tx) error {
+func requireKnownSchema(ctx context.Context, tx *sql.Tx) (int64, error) {
 	var count, minimum, maximum int64
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(MIN(version_id), 0), COALESCE(MAX(version_id), 0) FROM registry_migration_checksums`).Scan(&count, &minimum, &maximum); err != nil || count != KnownSchemaVersion || minimum != 1 || maximum != KnownSchemaVersion {
-		return fmt.Errorf("database schema is not version %d; object maintenance does not know its references", KnownSchemaVersion)
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(MIN(version_id), 0), COALESCE(MAX(version_id), 0) FROM registry_migration_checksums`).Scan(&count, &minimum, &maximum); err != nil || count != maximum || minimum != 1 || maximum < 47 || maximum > KnownSchemaVersion {
+		return 0, fmt.Errorf("database schema is outside versions 47–%d; object maintenance does not know its references", KnownSchemaVersion)
 	}
-	return nil
+	return maximum, nil
 }

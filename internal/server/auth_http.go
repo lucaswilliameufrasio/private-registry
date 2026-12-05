@@ -21,10 +21,12 @@ import (
 	"private-registry/internal/auth"
 	"private-registry/internal/cargo"
 	"private-registry/internal/gomod"
+	"private-registry/internal/hexregistry"
 	"private-registry/internal/npm"
 	"private-registry/internal/oci"
 	"private-registry/internal/pub"
 	"private-registry/internal/repositories"
+	"private-registry/internal/scim"
 	"private-registry/internal/sessions"
 	"private-registry/internal/trustedpub"
 	"private-registry/internal/webui"
@@ -57,6 +59,7 @@ type AuthHTTPConfig struct {
 	PubReceipts            *pub.ReceiptService
 	PubReadProtocol        bool
 	PubWriteProtocol       *PubWriteProtocolConfig
+	Hex                    *hexregistry.Service
 	// OCI enables the experimental /v2/ distribution routes when set.
 	OCI *oci.Service
 	// Replication reports SQLite replication health when it is enabled.
@@ -65,6 +68,8 @@ type AuthHTTPConfig struct {
 	Email EmailOutbox
 	// TrustedPublishing enables CI token exchange when set.
 	TrustedPublishing *trustedpub.Service
+	SCIM              *scim.Receiver
+	Authentik         *auth.AuthentikLogin
 }
 
 type authHTTP struct {
@@ -86,6 +91,10 @@ type authHTTP struct {
 	pubReadProtocol        bool
 	pubWriteProtocol       *pubWriteProtocol
 	pubMetadataSlots       chan struct{}
+	hex                    *hexregistry.Service
+	hexUploadSlots         chan struct{}
+	hexReadSlots           chan struct{}
+	hexKeySlots            chan struct{}
 	oci                    *oci.Service
 	replication            ReplicationStatus
 	email                  EmailOutbox
@@ -185,13 +194,14 @@ type repositoryVisibilityPolicyResponse struct {
 }
 
 type repositoryGrantItemResponse struct {
-	GrantID      string `json:"grant_id"`
-	RepositoryID string `json:"repository_id"`
-	WorkspaceID  string `json:"workspace_id"`
-	UserID       string `json:"user_id"`
-	Role         string `json:"role"`
-	GrantedBy    string `json:"granted_by"`
-	GrantedAt    string `json:"granted_at"`
+	GrantID       string `json:"grant_id"`
+	RepositoryID  string `json:"repository_id"`
+	WorkspaceID   string `json:"workspace_id"`
+	UserID        string `json:"user_id"`
+	Role          string `json:"role"`
+	GrantedBy     string `json:"granted_by"`
+	GrantedAt     string `json:"granted_at"`
+	SCIMMappingID string `json:"scim_mapping_id,omitempty"`
 }
 
 type repositoryGrantListResponse struct {
@@ -333,6 +343,10 @@ func NewHandler(
 		pubReadProtocol:        cfg.PubReadProtocol,
 		pubWriteProtocol:       pubWrite,
 		pubMetadataSlots:       make(chan struct{}, 4),
+		hex:                    cfg.Hex,
+		hexUploadSlots:         make(chan struct{}, min(artifactService.MaxConcurrentUploads(), 4)),
+		hexReadSlots:           make(chan struct{}, 4),
+		hexKeySlots:            make(chan struct{}, 1),
 		oci:                    cfg.OCI,
 		replication:            cfg.Replication,
 		email:                  cfg.Email,
@@ -347,6 +361,12 @@ func NewHandler(
 		personalTokenSlots:     make(chan struct{}, 16),
 	}
 	authentication.registerRoutes(router)
+	if cfg.SCIM != nil || cfg.Authentik != nil {
+		if cfg.SCIM == nil || cfg.Authentik == nil {
+			return nil, errors.New("Authentik requires OIDC, SCIM and reconciliation together")
+		}
+		authentication.registerAuthentikRoutes(router, cfg.SCIM, cfg.Authentik)
+	}
 	return router, nil
 }
 
@@ -441,6 +461,9 @@ func (h *authHTTP) registerRoutes(router chi.Router) {
 	}
 	if h.pubReadProtocol {
 		h.registerPubReadRoutes(router)
+	}
+	if h.hex != nil {
+		h.registerHexRoutes(router)
 	}
 	if h.pubWriteProtocol != nil {
 		h.registerPubWriteRoutes(router)
@@ -961,13 +984,14 @@ func (h *authHTTP) listRepositoryGrants(response http.ResponseWriter, request *h
 	}
 	for _, grant := range grants {
 		result.Grants = append(result.Grants, repositoryGrantItemResponse{
-			GrantID:      grant.ID,
-			RepositoryID: grant.RepositoryID,
-			WorkspaceID:  grant.WorkspaceID,
-			UserID:       grant.UserID,
-			Role:         string(grant.Role),
-			GrantedBy:    grant.GrantedBy,
-			GrantedAt:    grant.GrantedAt.Format(time.RFC3339Nano),
+			GrantID:       grant.ID,
+			RepositoryID:  grant.RepositoryID,
+			WorkspaceID:   grant.WorkspaceID,
+			UserID:        grant.UserID,
+			Role:          string(grant.Role),
+			GrantedBy:     grant.GrantedBy,
+			GrantedAt:     grant.GrantedAt.Format(time.RFC3339Nano),
+			SCIMMappingID: grant.SCIMMappingID,
 		})
 	}
 	if hasMore && len(grants) > 0 {

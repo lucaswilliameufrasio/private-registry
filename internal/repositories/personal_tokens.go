@@ -73,7 +73,7 @@ func (s *Service) IssuePersonalReadToken(ctx context.Context, actorUserID, works
 		Bearer:            "prp_" + id.String() + "." + base64.RawURLEncoding.EncodeToString(secret[:]),
 	}
 	err = s.WithRepositoryGrantTransaction(ctx, actorID, workspaceID, repositoryID, GrantReader, func(tx *sql.Tx) error {
-		query := `SELECT grant_id FROM registry_repository_grants WHERE user_id = ` + bind(s.driver, 1) + ` AND workspace_id = ` + bind(s.driver, 2) + ` AND repository_id = ` + bind(s.driver, 3) + ` AND role = 'reader' AND revoked_at IS NULL`
+		query := `SELECT grant_id FROM registry_repository_grants WHERE user_id = ` + bind(s.driver, 1) + ` AND workspace_id = ` + bind(s.driver, 2) + ` AND repository_id = ` + bind(s.driver, 3) + ` AND role = 'reader' AND revoked_at IS NULL ORDER BY CASE WHEN scim_mapping_id IS NULL THEN 0 ELSE 1 END, grant_id LIMIT 1`
 		var grantID string
 		if err := tx.QueryRowContext(ctx, query, actorID, workspaceID, repositoryID).Scan(&grantID); err != nil {
 			return errors.New("personal token grant could not be resolved")

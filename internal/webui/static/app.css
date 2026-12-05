@@ -29,6 +29,8 @@ button:disabled { opacity: .5; cursor: default; }
 .row > * { flex: 1 1 160px; }
 .row > button { flex: 0 0 auto; }
 .actions { display: flex; gap: .5rem; margin-top: .9rem; flex-wrap: wrap; }
+nav.actions { margin-bottom: .9rem; }
+.table-scroll { max-width: 100%; overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; font-size: .92rem; }
 th, td { text-align: left; padding: .45rem .4rem; border-bottom: 1px solid var(--line); vertical-align: top; }
 th { color: var(--muted); font-weight: 500; }
@@ -43,3 +45,4 @@ code, .secret { font-family: ui-monospace, SFMono-Regular, monospace; font-size:
 #toast { position: fixed; bottom: 1rem; right: 1rem; max-width: 420px; padding: .75rem 1rem; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 6px 20px rgba(0,0,0,.15); }
 #toast.error { border-color: var(--danger); }
 .badge.alert { border-color: var(--danger); color: var(--danger); }
+.download-link { display: block; margin-top: .35rem; }

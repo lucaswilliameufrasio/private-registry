@@ -177,6 +177,10 @@ func (s *Service) MaxUploadBytes() int64 {
 	return s.maxUploadBytes
 }
 
+func (s *Service) MaxConcurrentUploads() int {
+	return cap(s.uploadSlots)
+}
+
 func (s *Service) StartUpload(
 	ctx context.Context,
 	actorUserID string,
@@ -477,12 +481,13 @@ func (s *Service) Publish(
 		func(tx *sql.Tx) error {
 			var createdAt string
 			var publishedAt sql.NullString
-			query := `SELECT collection_name, version_label, status, created_by, created_at, published_at
+			var scimInvalidated int
+			query := `SELECT collection_name, version_label, status, created_by, created_at, published_at, scim_invalidated
 				FROM registry_generic_artifact_versions
 				WHERE artifact_version_id = ` + bind(s.driver, 1) + `
 					AND workspace_id = ` + bind(s.driver, 2) + ` AND repository_id = ` + bind(s.driver, 3)
 			if err := tx.QueryRowContext(ctx, query, artifactVersionID, workspaceID, repositoryID).Scan(
-				&artifact.Collection, &artifact.Version, &artifact.Status, &artifact.CreatedBy, &createdAt, &publishedAt); err != nil {
+				&artifact.Collection, &artifact.Version, &artifact.Status, &artifact.CreatedBy, &createdAt, &publishedAt, &scimInvalidated); err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
 					return ErrArtifactNotFound
 				}
@@ -512,6 +517,9 @@ func (s *Service) Publish(
 			}
 			if artifact.Status != "receiving" {
 				return ErrVersionConflict
+			}
+			if scimInvalidated != 0 {
+				return ErrVersionIncomplete
 			}
 			if err := repositories.RequireNoReview(ctx, tx, s.driver, workspaceID, repositoryID); err != nil {
 				return err

@@ -51,12 +51,19 @@ check-hex:
 	bash scripts/check-hex.sh
 
 test-integration: setup-floci setup-postgres setup-oci setup-authentik setup-mailpit check-hex
-	go test -p=1 -timeout=20m -tags=integration -count=3 ./...
+	@for round in 1 2 3; do \
+		echo "Integration round $$round/3"; \
+		CGO_ENABLED=0 go test -p=1 -timeout=20m -tags=integration -count=1 ./... || exit 1; \
+	done
 
 race: setup-floci setup-postgres setup-oci setup-authentik setup-mailpit check-hex
 	go test -p=1 -race -timeout=20m -tags=integration -count=1 ./...
 
 verify: build format-check lint test test-integration race
+
+.PHONY: verify-release
+verify-release:
+	bash scripts/verify-release.sh
 
 spike-sqlite:
 	go run ./cmd/spikes/sqlitebackup

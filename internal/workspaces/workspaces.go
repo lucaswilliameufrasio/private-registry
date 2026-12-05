@@ -515,11 +515,10 @@ func (s *Service) ListForUser(
 		FROM registry_workspace_memberships AS memberships
 		JOIN registry_workspaces AS workspaces
 			ON workspaces.workspace_id = memberships.workspace_id
-		JOIN registry_users AS users ON users.user_id = memberships.user_id
+		JOIN registry_authorized_users AS users ON users.user_id = memberships.user_id
 		WHERE memberships.user_id = ` + bind(s.driver, 1) + `
 			AND memberships.status = 'active'
-			AND workspaces.status = 'active'
-			AND users.status = 'active'`
+			AND workspaces.status = 'active'`
 	args := []any{normalizedUserID}
 	if afterWorkspaceID != "" {
 		query += " AND workspaces.workspace_id > " + bind(s.driver, 2)
@@ -623,14 +622,13 @@ func lockInstallationRow(ctx context.Context, tx *sql.Tx, driver config.Database
 }
 
 func requireActiveUser(ctx context.Context, tx *sql.Tx, driver config.DatabaseDriver, userID string) error {
-	var status string
-	query := "SELECT status FROM registry_users WHERE user_id = " + bind(driver, 1)
-	err := tx.QueryRowContext(ctx, query, userID).Scan(&status)
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && status != "active") {
-		return ErrUserUnavailable
-	}
-	if err != nil {
+	var authorized bool
+	query := "SELECT EXISTS (SELECT 1 FROM registry_authorized_users WHERE user_id = " + bind(driver, 1) + ")"
+	if err := tx.QueryRowContext(ctx, query, userID).Scan(&authorized); err != nil {
 		return errors.New("user status could not be checked")
+	}
+	if !authorized {
+		return ErrUserUnavailable
 	}
 	return nil
 }
@@ -785,12 +783,11 @@ func activeWorkspaceRole(
 	query := `SELECT memberships.role
 		FROM registry_workspace_memberships AS memberships
 		JOIN registry_workspaces AS workspaces ON workspaces.workspace_id = memberships.workspace_id
-		JOIN registry_users AS users ON users.user_id = memberships.user_id
+		JOIN registry_authorized_users AS users ON users.user_id = memberships.user_id
 		WHERE memberships.workspace_id = ` + bind(driver, 1) + `
 			AND memberships.user_id = ` + bind(driver, 2) + `
 			AND memberships.status = 'active'
-			AND workspaces.status = 'active'
-			AND users.status = 'active'`
+			AND workspaces.status = 'active'`
 	var role string
 	err := tx.QueryRowContext(ctx, query, workspaceID, userID).Scan(&role)
 	if errors.Is(err, sql.ErrNoRows) {

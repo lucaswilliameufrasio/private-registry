@@ -25,8 +25,12 @@ func (s *Service) checkGenericQuota(ctx context.Context, tx *sql.Tx, workspaceID
 	}
 	// Each published Go version owns its ZIP and separately served go.mod.
 	// Count both logical references, even when physical objects are shared.
-	var goUsage, goReserved, cargoUsage, cargoReserved, npmUsage, npmReserved, pubUsage, pubReserved, ociUsage int64
+	var goUsage, goReserved, cargoUsage, cargoReserved, npmUsage, npmReserved, pubUsage, pubReserved, ociUsage, hexUsage int64
 	if workspaceLimit.Valid {
+		query = `SELECT COALESCE(SUM(tarball_size), 0) FROM registry_hex_quota_objects WHERE workspace_id = ` + bind(s.driver, 1)
+		if err := tx.QueryRowContext(ctx, query, workspaceID).Scan(&hexUsage); err != nil || hexUsage < 0 {
+			return errors.New("workspace Hex quota usage could not be checked")
+		}
 		query = `SELECT COALESCE(SUM(zip_size + LENGTH(mod_bytes)), 0) FROM registry_go_module_versions WHERE workspace_id = ` + bind(s.driver, 1)
 		if err := tx.QueryRowContext(ctx, query, workspaceID).Scan(&goUsage); err != nil || goUsage < 0 {
 			return errors.New("workspace quota accounting could not be checked")
@@ -119,6 +123,9 @@ func (s *Service) checkGenericQuota(ctx context.Context, tx *sql.Tx, workspaceID
 			return ErrLogicalQuotaExceeded
 		}
 		if !limit.repository && ociUsage > limit.value.Int64-size-used-goUsage-goReserved-cargoUsage-cargoReserved-npmUsage-npmReserved-pubUsage-pubReserved {
+			return ErrLogicalQuotaExceeded
+		}
+		if !limit.repository && hexUsage > limit.value.Int64-size-used-goUsage-goReserved-cargoUsage-cargoReserved-npmUsage-npmReserved-pubUsage-pubReserved-ociUsage {
 			return ErrLogicalQuotaExceeded
 		}
 	}

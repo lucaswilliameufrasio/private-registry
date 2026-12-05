@@ -6,6 +6,7 @@ import (
 	"errors"
 	"time"
 
+	"private-registry/internal/config"
 	"private-registry/internal/repositories"
 )
 
@@ -28,6 +29,7 @@ type Policy struct {
 // workspace. OCI counts each blob once per repository it belongs to, plus the
 // stored manifest documents, regardless of physical deduplication.
 var quotaSources = []struct{ table, expression, condition string }{
+	{"registry_hex_quota_objects", "tarball_size", ""},
 	{"registry_generic_upload_sessions", "expected_size", " AND status IN ('receiving', 'uploading', 'uploaded', 'published')"},
 	{"registry_go_module_versions", "zip_size + LENGTH(mod_bytes)", ""},
 	{"registry_go_upload_sessions", "zip_size + LENGTH(mod_bytes)", " AND status IN ('receiving', 'uploading', 'uploaded')"},
@@ -237,6 +239,14 @@ func (s *Service) CollectUnreferencedBlobs(ctx context.Context, now time.Time, g
 		return 0, ErrUnavailable
 	}
 	defer func() { _ = tx.Rollback() }()
+	if s.driver == config.Postgres {
+		// Match the repository write transaction's lock before taking the
+		// DELETE snapshot. Otherwise GC can miss a concurrent publication.
+		var singleton int
+		if err := tx.QueryRowContext(ctx, `SELECT singleton_id FROM registry_installation WHERE singleton_id = 1 FOR UPDATE`).Scan(&singleton); err != nil {
+			return 0, ErrUnavailable
+		}
+	}
 	result, err := tx.ExecContext(ctx, `DELETE FROM registry_oci_blobs WHERE created_at_ms < `+s.bind(1)+` AND NOT EXISTS (SELECT 1 FROM registry_oci_manifest_references AS r WHERE r.repository_id = registry_oci_blobs.repository_id AND r.referenced_digest = registry_oci_blobs.digest AND r.kind = 'blob')`, cutoff)
 	if err != nil {
 		return 0, ErrUnavailable

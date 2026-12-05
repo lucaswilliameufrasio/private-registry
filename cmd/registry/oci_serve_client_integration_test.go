@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/pem"
 	"errors"
 	"io"
@@ -37,6 +38,8 @@ type ociServeFixture struct {
 	db         *sql.DB
 	host       string
 	caPath     string
+	owner      string
+	workspace  string
 	repository string
 	reference  string
 	write      string
@@ -46,6 +49,11 @@ type ociServeFixture struct {
 // startOCIServe runs the real serve command with OCI enabled behind a local
 // TLS front and prepares one repository with a write and a read token.
 func startOCIServe(t *testing.T) ociServeFixture {
+	t.Helper()
+	return startOCIServeWithTLSListener(t, nil)
+}
+
+func startOCIServeWithTLSListener(t *testing.T, tlsListener net.Listener) ociServeFixture {
 	t.Helper()
 	root := t.TempDir()
 	keys := filepath.Join(root, "keys")
@@ -65,10 +73,17 @@ func startOCIServe(t *testing.T) ociServeFixture {
 		t.Fatal(err)
 	}
 	proxy := httputil.NewSingleHostReverseProxy(upstream)
-	proxyServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	proxyServer := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.Header.Set("X-Forwarded-Proto", "https")
 		proxy.ServeHTTP(w, r)
 	}))
+	if tlsListener != nil {
+		if err := proxyServer.Listener.Close(); err != nil {
+			t.Fatal(err)
+		}
+		proxyServer.Listener = tlsListener
+	}
+	proxyServer.StartTLS()
 	t.Cleanup(proxyServer.Close)
 	t.Setenv("REGISTRY_DATA_DIR", filepath.Join(root, "data"))
 	t.Setenv("REGISTRY_DATABASE_DRIVER", "sqlite")
@@ -168,7 +183,7 @@ func startOCIServe(t *testing.T) ociServeFixture {
 	host := strings.TrimPrefix(proxyServer.URL, "https://")
 	reference := host + "/" + workspace.ID + "/" + repository.ID + "/team/artifact"
 
-	return ociServeFixture{ctx: ctx, root: root, db: db, host: host, caPath: caPath, repository: repository.ID, reference: reference, write: writeToken.Bearer, read: readToken.Bearer}
+	return ociServeFixture{ctx: ctx, root: root, db: db, host: host, caPath: caPath, owner: owner, workspace: workspace.ID, repository: repository.ID, reference: reference, write: writeToken.Bearer, read: readToken.Bearer}
 }
 
 // TestExperimentalOCIServeRealClientJourney pushes and pulls with the real
@@ -202,7 +217,13 @@ func TestExperimentalOCIServeRealClientJourney(t *testing.T) {
 		// No Docker configuration, credential helper or proxy is inherited.
 		command.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + root, "DOCKER_CONFIG=" + filepath.Join(root, "empty-docker-config"), "HTTP_PROXY=http://127.0.0.1:9", "HTTPS_PROXY=http://127.0.0.1:9", "NO_PROXY=127.0.0.1,localhost"}
 		output, err := command.CombinedOutput()
-		text := strings.ReplaceAll(string(output), token, "[redacted]")
+		text := string(output)
+		for _, credential := range []string{token, readBearer, writeBearer} {
+			if credential != "" {
+				text = strings.ReplaceAll(text, credential, "[redacted]")
+				text = strings.ReplaceAll(text, base64.StdEncoding.EncodeToString([]byte("token:"+credential)), "[redacted]")
+			}
+		}
 		if wantSuccess && err != nil {
 			t.Fatalf("oras %s failed: %v output=%s", args[0], err, text)
 		}
@@ -248,53 +269,79 @@ func TestExperimentalOCIServeRealClientJourney(t *testing.T) {
 		t.Fatalf("artifact pulled by the new tag differs: %v", err)
 	}
 	runORAS(destination, "", false, "pull", "--ca-file", caPath, reference+":v1")
+	const artifactType = "application/vnd.example.attestation"
+	if err := os.WriteFile(filepath.Join(source, "attestation.txt"), []byte("synthetic attestation"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runORAS(source, writeBearer, true, append([]string{"attach", "--artifact-type", artifactType, reference + ":v1", "attestation.txt:text/plain"}, credentials...)...)
+	discover := func(ref, read string) {
+		t.Helper()
+		output := runORAS(source, read, true, append([]string{"discover", "--distribution-spec", "v1.1-referrers-api", "--artifact-type", artifactType, "--format", "json", "--depth", "1", ref}, credentials...)...)
+		if !strings.Contains(output, artifactType) {
+			t.Fatalf("ORAS did not discover the attachment: %s", output)
+		}
+	}
+	discover(reference+":v1", readBearer)
+
+	repos, err := repositories.New(db, config.SQLite)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repos.EnableFormatCreation(repositories.FormatOCI); err != nil {
+		t.Fatal(err)
+	}
+	copyRepo, err := repos.CreateWithFormat(ctx, fixture.owner, fixture.workspace, "copies", "Copies", repositories.FormatOCI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, role := range []repositories.GrantRole{repositories.GrantReader, repositories.GrantPublisher} {
+		if _, err := repos.GrantRepositoryRole(ctx, fixture.owner, fixture.workspace, copyRepo.ID, fixture.owner, role); err != nil {
+			t.Fatal(err)
+		}
+	}
+	copyWrite, err := repos.IssueOCIWriteToken(ctx, fixture.owner, fixture.workspace, copyRepo.ID, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copyRef := fixture.host + "/" + fixture.workspace + "/" + copyRepo.ID + "/team/copy:v1"
+	// ORAS only attempts mount when both credential options match. Supply
+	// the distinct repository-scoped tokens as test-only HTTP headers.
+	basicHeader := func(token string) string {
+		return "Authorization:Basic " + base64.StdEncoding.EncodeToString([]byte("token:"+token))
+	}
+	runORAS(source, copyWrite.Bearer, true, "copy", "--recursive",
+		"--from-ca-file", caPath, "--from-header", basicHeader(readBearer),
+		"--to-ca-file", caPath, "--to-header", basicHeader(copyWrite.Bearer),
+		reference+":v1", copyRef)
+	discover(copyRef, copyWrite.Bearer)
+	var mounted int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM registry_audit_events WHERE action = 'oci_blob.mounted' AND target_id LIKE ?`, copyRepo.ID+"@%").Scan(&mounted); err != nil || mounted == 0 {
+		t.Fatalf("ORAS copy did not exercise mount: count=%d err=%v", mounted, err)
+	}
 	if entries, err := os.ReadDir(filepath.Join(root, "data", "oci-staging")); err != nil || len(entries) != 0 {
 		t.Fatalf("OCI staging not empty after the journey: %d %v", len(entries), err)
 	}
 }
 
 // TestExperimentalOCIServeDockerJourney pushes and pulls a locally built image
-// with the Docker CLI and daemon. It only runs when OCI_TEST_DOCKER=1, because
-// it needs a daemon that can reach this host's loopback and that treats the
-// loopback registry as insecure (Docker's default for 127.0.0.0/8).
+// with the Docker CLI and a local rootless daemon, on the daemon's loopback.
 func TestExperimentalOCIServeDockerJourney(t *testing.T) {
 	if os.Getenv("OCI_TEST_DOCKER") != "1" {
 		t.Skip("set OCI_TEST_DOCKER=1 to exercise the Docker daemon")
 	}
-	fixture := startOCIServe(t)
-	ctx := fixture.ctx
-	dockerConfig := filepath.Join(fixture.root, "docker-config")
-	if err := os.Mkdir(dockerConfig, 0o700); err != nil {
-		t.Fatal(err)
+	if expectedNetwork := os.Getenv(ociDockerChild); expectedNetwork != "" {
+		sendOCIDockerListener(t, expectedNetwork)
+		return
 	}
-	// The credentials go to a throwaway DOCKER_CONFIG, which would also hide
-	// the selected context, so the daemon endpoint is resolved first.
-	dockerHost := os.Getenv("DOCKER_HOST")
-	if dockerHost == "" {
-		output, err := exec.CommandContext(ctx, "docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}").Output()
-		if err != nil {
-			t.Fatalf("resolve Docker endpoint: %v", err)
-		}
-		dockerHost = strings.TrimSpace(string(output))
+	client := localOCIDocker(t)
+	if os.Getenv(ociDockerIsolated) != "1" {
+		client.runIsolated(t)
+		return
 	}
-	docker := func(stdin string, wantSuccess bool, args ...string) string {
-		t.Helper()
-		command := exec.CommandContext(ctx, "docker", args...)
-		command.Stdin = strings.NewReader(stdin)
-		command.Env = append(os.Environ(), "DOCKER_CONFIG="+dockerConfig, "DOCKER_HOST="+dockerHost)
-		output, err := command.CombinedOutput()
-		text := string(output)
-		for _, secret := range []string{fixture.write, fixture.read} {
-			text = strings.ReplaceAll(text, secret, "[redacted]")
-		}
-		if wantSuccess && err != nil {
-			t.Fatalf("docker %s failed: %v output=%s", args[0], err, text)
-		}
-		if !wantSuccess && err == nil {
-			t.Fatalf("docker %s unexpectedly succeeded: %s", args[0], text)
-		}
-		return text
-	}
+	// Docker's existing loopback policy accepts the fixture's local test
+	// certificate. The listener serves TLS only, with no HTTP fallback.
+	fixture := startOCIServeWithTLSListener(t, client.loopbackListener(t))
+	docker := client.journey(t, fixture)
 	// A one-layer image built without any network access.
 	layerDir := filepath.Join(fixture.root, "layer")
 	if err := os.Mkdir(layerDir, 0o700); err != nil {
@@ -305,35 +352,39 @@ func TestExperimentalOCIServeDockerJourney(t *testing.T) {
 		t.Fatal(err)
 	}
 	archive := filepath.Join(fixture.root, "layer.tar")
-	if output, err := exec.CommandContext(ctx, "tar", "-C", layerDir, "-cf", archive, "marker.txt").CombinedOutput(); err != nil {
+	if output, err := exec.CommandContext(fixture.ctx, "tar", "-C", layerDir, "-cf", archive, "marker.txt").CombinedOutput(); err != nil {
 		t.Fatalf("tar: %v %s", err, output)
 	}
 	image := fixture.host + "/" + strings.SplitN(fixture.reference, "/", 2)[1] + "-docker:v1"
-	docker("", true, "import", archive, image)
+	docker("", "import", archive, image)
+	imagePresent := true
 	t.Cleanup(func() {
-		cleanup := exec.Command("docker", "rmi", "--force", image)
-		cleanup.Env = append(os.Environ(), "DOCKER_HOST="+dockerHost)
-		_ = cleanup.Run()
+		if imagePresent {
+			client.cleanup(t, "rmi", image)
+		}
 	})
 
-	docker(fixture.read, true, "login", fixture.host, "--username", "token", "--password-stdin")
-	docker("", false, "push", image)
-	docker(fixture.write, true, "login", fixture.host, "--username", "token", "--password-stdin")
-	docker("", true, "push", image)
+	docker(fixture.read, "login", fixture.host, "--username", "token", "--password-stdin")
+	output, err := client.run(fixture.ctx, "", "push", image)
+	if err == nil || !strings.Contains(string(output), "denied") {
+		t.Fatalf("docker push with read token did not return an authorization denial: %v", err)
+	}
+	docker(fixture.write, "login", fixture.host, "--username", "token", "--password-stdin")
+	docker("", "push", image)
 	var tagged int
-	if err := fixture.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM registry_oci_tags WHERE repository_id = ? AND tag = 'v1'`, fixture.repository).Scan(&tagged); err != nil || tagged != 1 {
+	if err := fixture.db.QueryRowContext(fixture.ctx, `SELECT COUNT(*) FROM registry_oci_tags WHERE repository_id = ? AND tag = 'v1'`, fixture.repository).Scan(&tagged); err != nil || tagged != 1 {
 		t.Fatalf("tag after docker push: count=%d err=%v", tagged, err)
 	}
-	docker("", true, "rmi", "--force", image)
-	docker(fixture.read, true, "login", fixture.host, "--username", "token", "--password-stdin")
-	docker("", true, "pull", image)
-	container := strings.TrimSpace(docker("", true, "create", image, "/marker.txt"))
+	docker("", "rmi", image)
+	imagePresent = false
+	docker(fixture.read, "login", fixture.host, "--username", "token", "--password-stdin")
+	docker("", "pull", image)
+	imagePresent = true
+	container := strings.TrimSpace(docker("", "create", "--pull=never", "--network=none", image, "/marker.txt"))
 	t.Cleanup(func() {
-		cleanup := exec.Command("docker", "rm", "--force", container)
-		cleanup.Env = append(os.Environ(), "DOCKER_HOST="+dockerHost)
-		_ = cleanup.Run()
+		client.cleanup(t, "rm", container)
 	})
-	extracted := docker("", true, "cp", container+":/marker.txt", "-")
+	extracted := docker("", "cp", container+":/marker.txt", "-")
 	if !strings.Contains(extracted, marker) {
 		t.Fatal("pulled image does not contain the pushed layer")
 	}
