@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 
 function required(name) {
   const value = process.env[name];
@@ -104,26 +104,48 @@ async function publish() {
     throw new Error('Token npm-write ausente ou inválido');
   }
 
-  const temporary = mkdtempSync(join(tmpdir(), 'private-registry-npm-'));
+  const project = realpathSync(process.cwd());
+  let tempRoot = realpathSync(tmpdir());
+  if (tempRoot === project || tempRoot.startsWith(`${project}${sep}`)) {
+    tempRoot = realpathSync('/tmp');
+  }
+  if (tempRoot === project || tempRoot.startsWith(`${project}${sep}`)) {
+    throw new Error('O diretório temporário para npm deve ficar fora do pacote');
+  }
+  const temporary = mkdtempSync(join(tempRoot, 'private-registry-npm-'));
   try {
     const npmrc = join(temporary, 'npmrc');
-    writeFileSync(npmrc, `//${parsed.host}${path}:_authToken=\${PRIVATE_REGISTRY_NPM_AUTH}\n`, { mode: 0o600 });
-    const npmEnvironment = { ...process.env, PRIVATE_REGISTRY_NPM_AUTH: bearer };
-    delete npmEnvironment.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
-    delete npmEnvironment.ACTIONS_ID_TOKEN_REQUEST_URL;
-    delete npmEnvironment.REGISTRY_NPM_WRITE_TOKEN;
-    const result = spawnSync('npm', [
-      'publish', ...registryFlags, `--userconfig=${npmrc}`, '--dry-run=false',
-      `--cache=${join(temporary, 'cache')}`, '--ignore-scripts', '--no-audit',
-      '--no-provenance', '--fetch-retries=0', '--loglevel=error', '--logs-max=0',
-    ], { env: npmEnvironment, encoding: 'utf8' });
-    if (result.status !== 0) {
-      const detail = (result.stderr || '').replaceAll(bearer, '[oculto]').trim();
-      if (detail) {
-        console.error(detail);
-      }
-      throw new Error(`npm publish falhou (${result.error?.code || result.signal || result.status})`);
+    const globalConfig = join(temporary, 'global-npmrc');
+    writeFileSync(npmrc, '', { mode: 0o600 });
+    writeFileSync(globalConfig, '', { mode: 0o600 });
+    // Do not inherit npm config, proxies, NODE_OPTIONS or unrelated job credentials.
+    const npmEnvironment = { PATH: process.env.PATH, HOME: temporary, TMPDIR: temporary };
+    if (process.env.NODE_EXTRA_CA_CERTS) {
+      npmEnvironment.NODE_EXTRA_CA_CERTS = process.env.NODE_EXTRA_CA_CERTS;
     }
+    const commonFlags = [
+      `--prefix=${temporary}`, `--userconfig=${npmrc}`, `--globalconfig=${globalConfig}`,
+      `--cache=${join(temporary, 'cache')}`, '--ignore-scripts', '--no-audit',
+      '--no-update-notifier', '--fetch-retries=0', '--loglevel=error', '--logs-max=0',
+    ];
+    const runNpm = (command, args, env) => {
+      // npm output and debug logs may contain credentials or configuration.
+      const result = spawnSync('npm', [command, ...args, ...commonFlags], {
+        cwd: temporary, env, stdio: 'ignore',
+      });
+      if (result.status !== 0) {
+        throw new Error(`npm ${command} falhou (${result.error?.code || result.signal || result.status})`);
+      }
+    };
+    runNpm('pack', [project, `--pack-destination=${temporary}`, '--offline'], npmEnvironment);
+    const archives = readdirSync(temporary).filter((file) => file.endsWith('.tgz'));
+    if (archives.length !== 1) {
+      throw new Error('npm pack não gerou exatamente um pacote');
+    }
+    writeFileSync(npmrc, `//${parsed.host}${path}:_authToken=\${PRIVATE_REGISTRY_NPM_AUTH}\n`, { mode: 0o600 });
+    runNpm('publish', [
+      join(temporary, archives[0]), ...registryFlags, '--dry-run=false', '--no-provenance',
+    ], { ...npmEnvironment, PRIVATE_REGISTRY_NPM_AUTH: bearer });
     console.log('npm publish concluído');
   } finally {
     rmSync(temporary, { recursive: true, force: true });

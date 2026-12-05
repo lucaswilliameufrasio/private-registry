@@ -8,7 +8,6 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -41,7 +40,7 @@ func TestPostgresServeExcludesOtherDataDirectoriesAndStopsOnSessionLoss(t *testi
 	t.Setenv("REGISTRY_ASSET_ORIGIN", "https://assets.example")
 	t.Setenv("REGISTRY_TRUSTED_PROXIES", "127.0.0.1")
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	firstAddress := configurePostgresServeInstance(t, ctx, logger)
+	configurePostgresServeInstance(t, ctx, logger)
 	if err := run(ctx, []string{"migrate"}, logger); err != nil {
 		t.Fatal(err)
 	}
@@ -49,39 +48,34 @@ func TestPostgresServeExcludesOtherDataDirectoriesAndStopsOnSessionLoss(t *testi
 	client := &http.Client{Timeout: time.Second, Transport: &http.Transport{}}
 	defer client.CloseIdleConnections()
 
-	serve := func(address string) (context.CancelFunc, <-chan error) {
+	serve := func() (string, context.CancelFunc, <-chan error) {
 		serverCtx, stop := context.WithCancel(ctx)
 		done := make(chan struct{})
 		result := make(chan error, 1)
+		addressLog := &serveAddressLog{ready: make(chan string, 1)}
+		serverLogger := slog.New(slog.NewJSONHandler(addressLog, nil))
 		go func() {
 			defer close(done)
-			result <- run(serverCtx, []string{"serve"}, logger)
+			result <- run(serverCtx, []string{"serve"}, serverLogger)
 		}()
 		t.Cleanup(func() {
 			stop()
 			<-done
-		})
-		startup, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
-		for {
-			response, err := client.Get("http://" + address + "/readyz")
-			if err == nil {
-				_ = response.Body.Close()
-				if response.StatusCode == http.StatusNoContent {
-					return stop, result
-				}
-			}
 			select {
 			case err := <-result:
-				t.Fatalf("serve exited before becoming ready: %v", err)
-			case <-startup.Done():
-				t.Fatal("serve did not become ready")
-			case <-time.After(20 * time.Millisecond):
+				if err != nil {
+					t.Errorf("serve stopped: %v", err)
+				}
+			default:
+				// The assertion already checked the exit result.
 			}
-		}
+		})
+		address := addressLog.wait(t, ctx, done)
+		waitForDrillHTTP(t, ctx, "http://"+address+"/readyz", http.StatusNoContent, done)
+		return address, stop, result
 	}
-	stopFirst, firstResult := serve(firstAddress)
-	secondAddress := configurePostgresServeInstance(t, ctx, logger)
+	_, stopFirst, firstResult := serve()
+	configurePostgresServeInstance(t, ctx, logger)
 	attempt, stopAttempt := context.WithTimeout(ctx, 5*time.Second)
 	defer stopAttempt()
 	if err := run(attempt, []string{"serve"}, logger); !errors.Is(err, postgreslock.ErrAlreadyServing) {
@@ -92,7 +86,7 @@ func TestPostgresServeExcludesOtherDataDirectoriesAndStopsOnSessionLoss(t *testi
 	if err := <-firstResult; err != nil {
 		t.Fatalf("stop first serve: %v", err)
 	}
-	_, secondResult := serve(secondAddress)
+	secondAddress, _, secondResult := serve()
 	db, err := database.Open(ctx, config.Config{
 		DatabaseDriver: config.Postgres, DatabaseDSN: fixture.DSN(), DatabaseMaxOpenConns: 1,
 	})
@@ -121,7 +115,7 @@ func TestPostgresServeExcludesOtherDataDirectoriesAndStopsOnSessionLoss(t *testi
 	if err := run(ctx, []string{"recover-object-maintenance", "--confirm-stopped", id.String()}, logger); err != nil {
 		t.Fatalf("release stopped serve: %v", err)
 	}
-	stopRestarted, restartedResult := serve(secondAddress)
+	_, stopRestarted, restartedResult := serve()
 	stopRestarted()
 	if err := <-restartedResult; err != nil {
 		t.Fatalf("stop restarted serve: %v", err)
@@ -154,7 +148,7 @@ func activePostgresObjectRun(t *testing.T, ctx context.Context, db *sql.DB, oper
 	return id
 }
 
-func configurePostgresServeInstance(t *testing.T, ctx context.Context, logger *slog.Logger) string {
+func configurePostgresServeInstance(t *testing.T, ctx context.Context, logger *slog.Logger) {
 	t.Helper()
 	root := t.TempDir()
 	keyDir := filepath.Join(root, "keys")
@@ -166,14 +160,5 @@ func configurePostgresServeInstance(t *testing.T, ctx context.Context, logger *s
 	if err := run(ctx, []string{"init-master-key"}, logger); err != nil {
 		t.Fatal(err)
 	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	address := listener.Addr().String()
-	if err := listener.Close(); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("REGISTRY_LISTEN_ADDRESS", address)
-	return address
+	t.Setenv("REGISTRY_LISTEN_ADDRESS", "127.0.0.1:0")
 }

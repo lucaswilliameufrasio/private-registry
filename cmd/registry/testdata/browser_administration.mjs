@@ -3,7 +3,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 export async function administrationJourney({
-  step, evaluate, send, waitFor, fill, choose, submit, confirmSubmit, visit, has,
+  step, evaluate, send, waitFor, fill, choose, submit, confirmSubmit, visit, has, writeCount,
   workspaceHash, npmHash, npmDocuments, cargoArchive, pubArchive, fixtureDir,
 }) {
   const workspace = workspaceHash.split("/").at(-1);
@@ -217,10 +217,21 @@ export async function administrationJourney({
   await waitFor(has("Política atual: Privado ou público não listado"), "updated installation policy");
   await visit(genericHash + "/visibility");
   await choose("visibility", "unlisted");
+  const visibilityPath = repositoryAPI(genericHash) + "/visibility";
+  const readVisibility = async () => {
+    const { repositories } = await call("GET", workspaceAPI + "/repositories");
+    return repositories.find((repository) => repository.repository_id === generic)?.visibility;
+  };
+  const beforeVisibilityCancel = writeCount("PATCH", visibilityPath);
   await confirmSubmit("Salvar visibilidade", false);
-  await waitFor(has("Visibilidade atual: Privado"), "cancel preserved visibility");
+  if (await readVisibility() !== "private" || writeCount("PATCH", visibilityPath) !== beforeVisibilityCancel) {
+    throw new Error("canceling visibility did not preserve the repository without a PATCH");
+  }
   await confirmSubmit("Salvar visibilidade");
   await waitFor(has("Visibilidade atual: Público não listado"), "updated repository visibility");
+  if (await readVisibility() !== "unlisted" || writeCount("PATCH", visibilityPath) !== beforeVisibilityCancel + 1) {
+    throw new Error("confirming visibility did not send exactly one PATCH and update the repository");
+  }
   await choose("visibility", "private");
   await submit("Salvar visibilidade");
   await waitFor(has("Visibilidade atual: Privado"), "restored private visibility");
@@ -232,10 +243,21 @@ export async function administrationJourney({
   await waitFor(has("Nenhuma tarefa nesta página."), "job left dead queue");
   await visit("#/admin/jobs?queue=recovery");
   await waitFor(has("expire-go-uploads"), "held job fixture");
+  const readRecoveryJobs = async () => (await call("GET", "/api/v1/admin/jobs/recovery")).jobs;
+  const heldJob = (await readRecoveryJobs()).find((job) => job.kind === "expire-go-uploads");
+  if (!heldJob?.job_id) throw new Error("missing recovery job in server queue");
+  const releasePath = "/api/v1/admin/jobs/" + encodeURIComponent(heldJob.job_id) + "/release-recovery";
+  const jobIsHeld = async () => (await readRecoveryJobs()).some((job) => job.job_id === heldJob.job_id);
+  const beforeReleaseCancel = writeCount("POST", releasePath);
   await confirmSubmit("Liberar tarefa", false);
-  await waitFor(has("expire-go-uploads"), "cancel preserved held job");
+  if (!await jobIsHeld() || writeCount("POST", releasePath) !== beforeReleaseCancel) {
+    throw new Error("canceling release did not preserve the held job without a POST");
+  }
   await confirmSubmit("Liberar tarefa");
   await waitFor(has("Nenhuma tarefa nesta página."), "job left recovery queue");
+  if (await jobIsHeld() || writeCount("POST", releasePath) !== beforeReleaseCancel + 1) {
+    throw new Error("confirming release did not send exactly one POST and remove the held job");
+  }
 
   step("OCI review, immutability, nested-image tag removal and manifest removal");
   const ociToken = await makePublisher(ociHash, account.user_id, "oci");

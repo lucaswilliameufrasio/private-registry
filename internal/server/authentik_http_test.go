@@ -165,4 +165,40 @@ func TestAuthentikSCIMControlsOIDCSignIn(t *testing.T) {
 	if response.Code != 200 {
 		t.Fatalf("local administrator could not read SCIM health: %d %s", response.Code, response.Body)
 	}
+	t.Run("admin HTTP1 rejected bodies", func(t *testing.T) {
+		server := httptest.NewTLSServer(handler)
+		defer server.Close()
+		client := server.Client()
+		client.Timeout = 2 * time.Second
+		checkRejection := func(method, path string, want int) {
+			t.Helper()
+			request, err := http.NewRequest(method, server.URL+path, strings.NewReader(`{}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			request.Host = "registry.example"
+			request.Header.Set("Origin", authTestOrigin)
+			request.Header.Set("Content-Type", "text/plain")
+			request.Header.Set("Expect", "100-continue")
+			request.Header.Set(csrfHeaderName, adminCookies[csrfCookieName].Value)
+			for _, cookie := range adminCookies {
+				request.AddCookie(cookie)
+			}
+			response, err := client.Do(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			response.Body.Close()
+			if response.StatusCode != want || !response.Close {
+				t.Fatalf("%s: status = %d, want %d; close = %t", path, response.StatusCode, want, response.Close)
+			}
+		}
+		checkRejection(http.MethodPost, "/api/v1/admin/scim/users/synthetic/exception", http.StatusUnsupportedMediaType)
+		checkRejection(http.MethodPut, "/api/v1/admin/scim/mappings", http.StatusUnsupportedMediaType)
+		if _, err := fixture.db.ExecContext(ctx, `DELETE FROM registry_instance_admins`); err != nil {
+			t.Fatal(err)
+		}
+		checkRejection(http.MethodPost, "/api/v1/admin/scim/users/synthetic/exception", http.StatusForbidden)
+		checkRejection(http.MethodPut, "/api/v1/admin/scim/mappings", http.StatusForbidden)
+	})
 }

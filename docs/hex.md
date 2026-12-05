@@ -32,7 +32,8 @@ a quem os consumirá. A entrega Hex é sempre autenticada.
 
 As quotas em bytes do workspace e do repositório incluem reservas vigentes e
 todos os tarballs de recibos retidos, inclusive os rejeitados. Sem quota
-configurada, não há teto em bytes para o histórico rejeitado. Se um envio for
+configurada, o Hex aplica limites próprios de 1 GiB por repositório e 4 GiB
+por workspace aos bytes Hex. Se um envio for
 interrompido, a reserva expira em até 30 segundos. Um objeto gravado sem
 recibo finalizado é elegível para a coleta offline após o período de carência;
 ele não é exigido no backup.

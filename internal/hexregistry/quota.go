@@ -6,6 +6,11 @@ import (
 	"errors"
 )
 
+const (
+	defaultRepositoryHexBytes = 1 << 30
+	defaultWorkspaceHexBytes  = 4 << 30
+)
+
 func (s *Service) checkQuota(ctx context.Context, tx *sql.Tx, workspace, repository string, size int64) error {
 	query := `SELECT w.logical_quota_bytes, r.logical_quota_bytes FROM registry_workspaces w
 		JOIN registry_repositories r ON r.workspace_id = w.workspace_id WHERE w.workspace_id = ` + s.bind(1) + ` AND r.repository_id = ` + s.bind(2)
@@ -14,13 +19,15 @@ func (s *Service) checkQuota(ctx context.Context, tx *sql.Tx, workspace, reposit
 		return err
 	}
 	for _, limit := range []struct {
-		value sql.NullInt64
-		local bool
-	}{{repoLimit, true}, {workspaceLimit, false}} {
-		if !limit.value.Valid {
-			continue
+		value    sql.NullInt64
+		local    bool
+		fallback int64
+	}{{repoLimit, true, defaultRepositoryHexBytes}, {workspaceLimit, false, defaultWorkspaceHexBytes}} {
+		maximum := limit.fallback
+		if limit.value.Valid {
+			maximum = limit.value.Int64
 		}
-		remaining := limit.value.Int64 - size
+		remaining := maximum - size
 		if remaining < 0 {
 			return ErrQuota
 		}
@@ -38,7 +45,7 @@ func (s *Service) checkQuota(ctx context.Context, tx *sql.Tx, workspace, reposit
 			{"registry_oci_blobs", "size_bytes", ""},
 			{"registry_oci_manifests", "LENGTH(content)", ""},
 		} {
-			if limit.local && source.table != "registry_hex_quota_objects" {
+			if (limit.local || !limit.value.Valid) && source.table != "registry_hex_quota_objects" {
 				continue
 			}
 			query := `SELECT COALESCE(SUM(` + source.expression + `), 0) FROM ` + source.table + ` WHERE workspace_id = ` + s.bind(1) + source.filter

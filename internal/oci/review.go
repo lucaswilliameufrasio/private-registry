@@ -149,10 +149,10 @@ func (s *Service) DecideReview(ctx context.Context, actor, workspace, repository
 			var publisher bool
 			query := `SELECT EXISTS (
 				SELECT 1 FROM registry_repository_grants g
-				JOIN registry_users u ON u.user_id = g.user_id
+				JOIN registry_authorized_users u ON u.user_id = g.user_id
 				JOIN registry_workspace_memberships m ON m.workspace_id = g.workspace_id AND m.user_id = g.user_id
 				WHERE g.user_id = ` + s.bind(1) + ` AND g.workspace_id = ` + s.bind(2) + ` AND g.repository_id = ` + s.bind(3) + `
-				AND g.role = 'publisher' AND g.revoked_at IS NULL AND u.status = 'active' AND m.status = 'active'
+				AND g.role = 'publisher' AND g.revoked_at IS NULL AND m.status = 'active'
 			)`
 			if err := tx.QueryRowContext(ctx, query, submitter, workspace, repository).Scan(&publisher); err != nil {
 				return ErrUnavailable

@@ -19,9 +19,9 @@ var (
 // addition to the instance lock used by serve.
 func WithSourceLock(ctx context.Context, cfg config.Config, exclusive bool, work func(context.Context) error) (err error) {
 	if cfg.DatabaseDriver == config.SQLite {
-		lock, err := acquireSourceFileLock(cfg.DataDir, exclusive)
-		if err != nil {
-			return err
+		lock, lockErr := acquireSourceFileLock(cfg.DataDir, exclusive)
+		if lockErr != nil {
+			return lockErr
 		}
 		defer func() { err = errors.Join(err, lock.Release()) }()
 		return work(ctx)

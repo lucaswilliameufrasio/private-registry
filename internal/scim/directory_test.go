@@ -230,12 +230,14 @@ func exerciseDirectory(t *testing.T, ctx context.Context, cfg config.Config) {
 		t.Fatal(err)
 	}
 	activeGrants(1)
-	draftID := uuid.NewString()
-	databaseCall(func(tx transaction) error {
-		return tx.exec(`INSERT INTO registry_generic_artifact_versions
-			(artifact_version_id, workspace_id, repository_id, collection_name, version_label, status, created_by, created_at)
-			VALUES ($1, $2, $3, 'scim-fixture', 'v1', 'receiving', $4, 'now')`, draftID, ws.ID, repo.ID, user.ID)
-	})
+	checkUploadRetirement := prepareUploadRetirement(t, ctx, d, repos, ws.ID, repo.ID, admin, user.ID)
+	ownerWorkspace, err := workspaceService.CreateWorkspace(ctx, admin, "scim-owners", "Owner protection")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := workspaceService.SetMembershipRole(ctx, admin, ownerWorkspace.ID, user.ID, workspaces.RoleOwner); err != nil {
+		t.Fatal(err)
+	}
 	issued, err := repos.IssuePersonalReadToken(ctx, user.ID, ws.ID, repo.ID, time.Hour)
 	if err != nil {
 		t.Fatal(err)
@@ -286,6 +288,12 @@ func exerciseDirectory(t *testing.T, ctx context.Context, cfg config.Config) {
 		return tx.exec(`UPDATE registry_scim_directory SET failed_since_ms = $1`, time.Now().Add(-2*time.Hour).UnixMilli())
 	})
 	generateStatus(user.ID, "active")
+	if err := workspaceService.RemoveMembership(ctx, admin, ownerWorkspace.ID, admin); !errors.Is(err, workspaces.ErrLastOwner) {
+		t.Fatalf("last authorized owner could leave before sweep: %v", err)
+	}
+	if err := workspaceService.SetMembershipRole(ctx, admin, ownerWorkspace.ID, admin, workspaces.RoleMember); !errors.Is(err, workspaces.ErrLastOwner) {
+		t.Fatalf("last authorized owner could demote themselves before sweep: %v", err)
+	}
 	if cfg.DatabaseDriver == config.Postgres {
 		lock, err := db.BeginTx(ctx, nil)
 		if err != nil {
@@ -414,16 +422,7 @@ func exerciseDirectory(t *testing.T, ctx context.Context, cfg config.Config) {
 	generateStatus(user.ID, "active")
 	generateStatus(other.ID, "suspended")
 	activeGrants(0)
-	databaseCall(func(tx transaction) error {
-		var invalidated int
-		if err := tx.row(`SELECT scim_invalidated FROM registry_generic_artifact_versions WHERE artifact_version_id = $1`, draftID).Scan(&invalidated); err != nil {
-			return err
-		}
-		if invalidated != 1 {
-			t.Fatal("pending draft lost its invalidation during reconciliation")
-		}
-		return nil
-	})
+	checkUploadRetirement()
 	if _, err := store.Validate(ctx, overrideSession.BearerToken); err == nil {
 		t.Fatal("exception session was resurrected")
 	}
@@ -480,4 +479,6 @@ func exerciseDirectory(t *testing.T, ctx context.Context, cfg config.Config) {
 		}
 		return nil
 	})
+	exerciseSnapshotMemberDiff(t, ctx, d, &now)
+	exerciseProvisioningCapacity(t, ctx, d, &now)
 }

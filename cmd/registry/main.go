@@ -134,6 +134,9 @@ func run(ctx context.Context, args []string, logger *slog.Logger) (err error) {
 		// Must run before anything opens the database: opening creates it.
 		return runRestoreDatabase(ctx, cfg, logger)
 	}
+	if stoppedRun != uuid.Nil && cfg.DatabaseDriver == config.SQLite {
+		return recoverObjectMaintenance(ctx, nil, cfg, logger, stoppedRun)
+	}
 
 	db, err := database.Open(ctx, cfg)
 	if err != nil {
@@ -184,6 +187,11 @@ func run(ctx context.Context, args []string, logger *slog.Logger) (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, instanceLock.Release()) }()
+	if cfg.DatabaseDriver == config.SQLite {
+		if err := objectmaint.CheckLocalReservation(cfg.DataDir); err != nil {
+			return err
+		}
+	}
 	var lockLoss context.Context
 	// An error after starting work may leave handlers or workers active.
 	drained := true
@@ -716,19 +724,37 @@ func runRestoreDatabase(ctx context.Context, cfg config.Config, logger *slog.Log
 }
 
 func runObjectMaintenance(ctx context.Context, db *sql.DB, cfg config.Config, logger *slog.Logger, command string, apply bool) error {
-	return withObjectMaintenance(ctx, db, cfg, logger, command == "collect-objects" && apply, func(ctx context.Context) error {
-		return runLockedObjectMaintenance(ctx, db, cfg, logger, command, apply)
+	return withObjectMaintenance(ctx, db, cfg, logger, func(ctx context.Context, reservePostgres func() error) error {
+		if command == "migrate-objects" {
+			return copyStoredObjects(ctx, cfg, logger)
+		}
+		store, err := openObjectStore(cfg)
+		if err != nil {
+			return err
+		}
+		if apply {
+			if err := reservePostgres(); err != nil {
+				return err
+			}
+		}
+		return collectStoredObjects(ctx, db, cfg, logger, store, apply)
 	})
 }
 
-// withObjectMaintenance acquires the durable reservation before reading any
-// references and leaves it in place if destructive work fails or is canceled.
-func withObjectMaintenance(ctx context.Context, db *sql.DB, cfg config.Config, logger *slog.Logger, destructive bool, work func(context.Context) error) (err error) {
+// withObjectMaintenance holds the offline locks and reserves destructive
+// PostgreSQL runs before reading any references. SQLite + S3 reserves lazily
+// inside collection, just before deleting.
+func withObjectMaintenance(ctx context.Context, db *sql.DB, cfg config.Config, logger *slog.Logger, work func(context.Context, func() error) error) (err error) {
 	lock, err := objectmaint.AcquireInstanceLock(cfg.DataDir)
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, lock.Release()) }()
+	if cfg.DatabaseDriver == config.SQLite {
+		if err := objectmaint.CheckLocalReservation(cfg.DataDir); err != nil {
+			return err
+		}
+	}
 	var instance *postgreslock.Lock
 	if cfg.DatabaseDriver == config.Postgres {
 		instance, err = postgreslock.Acquire(ctx, cfg)
@@ -752,15 +778,18 @@ func withObjectMaintenance(ctx context.Context, db *sql.DB, cfg config.Config, l
 		if err := verifyServeSchema(ctx, db, cfg.DatabaseDriver); err != nil {
 			return err
 		}
-		if destructive && instance != nil {
+		return work(ctx, func() error {
+			if instance == nil {
+				return nil
+			}
 			var err error
 			runID, err = instance.BeginObjectRun(ctx, "collect-objects")
 			if err != nil {
 				return err
 			}
 			logger.Info("PostgreSQL object operation reserved", "operation", "collect-objects", "run_id", runID)
-		}
-		return work(ctx)
+			return nil
+		})
 	})
 	if runID != uuid.Nil {
 		err = errors.Join(err, context.Cause(ctx), context.Cause(instance.Loss()))
@@ -773,17 +802,28 @@ func withObjectMaintenance(ctx context.Context, db *sql.DB, cfg config.Config, l
 }
 
 func recoverObjectMaintenance(ctx context.Context, db *sql.DB, cfg config.Config, logger *slog.Logger, id uuid.UUID) (err error) {
-	if cfg.DatabaseDriver != config.Postgres {
-		return errors.New("recover-object-maintenance requires PostgreSQL")
-	}
-	if err := verifyServeSchema(ctx, db, cfg.DatabaseDriver); err != nil {
-		return err
+	if cfg.DatabaseDriver == config.Postgres {
+		if err := verifyServeSchema(ctx, db, cfg.DatabaseDriver); err != nil {
+			return err
+		}
 	}
 	local, err := objectmaint.AcquireInstanceLock(cfg.DataDir)
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, local.Release()) }()
+	if cfg.DatabaseDriver == config.SQLite {
+		return objectmaint.WithSourceLock(ctx, cfg, true, func(ctx context.Context) error {
+			if err := context.Cause(ctx); err != nil {
+				return err
+			}
+			if err := objectmaint.ReleaseLocalReservation(cfg.DataDir, id); err != nil {
+				return err
+			}
+			logger.Info("operator released SQLite object operation", "run_id", id)
+			return nil
+		})
+	}
 	instance, err := postgreslock.Acquire(ctx, cfg)
 	if err != nil {
 		return err
@@ -798,35 +838,40 @@ func recoverObjectMaintenance(ctx context.Context, db *sql.DB, cfg config.Config
 	})
 }
 
-func runLockedObjectMaintenance(ctx context.Context, db *sql.DB, cfg config.Config, logger *slog.Logger, command string, apply bool) error {
-	if command == "migrate-objects" {
-		if cfg.Storage.Driver != config.StorageS3 {
-			return errors.New("migrate-objects copies the filesystem object store into S3; configure REGISTRY_STORAGE_DRIVER=s3 and its destination first")
-		}
-		source, err := storage.NewFileSystem(filepath.Join(cfg.DataDir, "object-store"))
-		if err != nil {
-			return err
-		}
-		destination, err := openObjectStore(cfg)
-		if err != nil {
-			return err
-		}
-		report, err := objectmaint.Copy(ctx, source, destination, config.MaxConfiguredUploadBytes, func(progress objectmaint.CopyReport) {
-			logger.Info("objects copied so far", "objects", progress.Copied, "bytes", progress.Bytes)
-		})
-		if err != nil {
-			return err
-		}
-		logger.Info("object migration complete; the filesystem copy was kept", "objects", report.Copied, "bytes", report.Bytes)
-		return nil
+func copyStoredObjects(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
+	if cfg.Storage.Driver != config.StorageS3 {
+		return errors.New("migrate-objects copies the filesystem object store into S3; configure REGISTRY_STORAGE_DRIVER=s3 and its destination first")
 	}
-	store, err := openObjectStore(cfg)
+	source, err := storage.NewFileSystem(filepath.Join(cfg.DataDir, "object-store"))
 	if err != nil {
 		return err
 	}
+	destination, err := openObjectStore(cfg)
+	if err != nil {
+		return err
+	}
+	report, err := objectmaint.Copy(ctx, source, destination, config.MaxConfiguredUploadBytes, func(progress objectmaint.CopyReport) {
+		logger.Info("objects copied so far", "objects", progress.Copied, "bytes", progress.Bytes)
+	})
+	if err != nil {
+		return err
+	}
+	logger.Info("object migration complete; the filesystem copy was kept", "objects", report.Copied, "bytes", report.Bytes)
+	return nil
+}
+
+func collectStoredObjects(ctx context.Context, db *sql.DB, cfg config.Config, logger *slog.Logger, store storage.Driver, apply bool) error {
 	walkCtx, cancel := context.WithTimeout(ctx, 6*time.Hour)
 	defer cancel()
-	report, err := objectmaint.Collect(walkCtx, db, cfg.DatabaseDriver, store, time.Now(), objectCollectionGrace, apply)
+	var report objectmaint.CollectionReport
+	var err error
+	if apply && cfg.DatabaseDriver == config.SQLite && cfg.Storage.Driver == config.StorageS3 {
+		report, err = objectmaint.CollectSQLiteS3(walkCtx, db, cfg.DataDir, store, time.Now(), objectCollectionGrace, func(id uuid.UUID) {
+			logger.Info("SQLite object operation reserved", "operation", "collect-objects", "run_id", id)
+		})
+	} else {
+		report, err = objectmaint.Collect(walkCtx, db, cfg.DatabaseDriver, store, time.Now(), objectCollectionGrace, apply)
+	}
 	logger.Info("object collection", "apply", apply, "scanned", report.Scanned, "referenced", report.Referenced, "too_recent", report.TooRecent, "unreferenced", report.Unreferenced, "unreferenced_bytes", report.UnrefBytes, "deleted", report.Deleted, "deleted_bytes", report.DeletedBytes)
 	if err != nil {
 		return err
@@ -926,6 +971,11 @@ func runBackupCommand(ctx context.Context, command string, args []string, logger
 			return err
 		}
 		defer func() { err = errors.Join(err, lock.Release()) }()
+		if cfg.DatabaseDriver == config.SQLite {
+			if err := objectmaint.CheckLocalReservation(cfg.DataDir); err != nil {
+				return err
+			}
+		}
 		report, err := fullbackup.Restore(runCtx, options)
 		if err != nil {
 			return err

@@ -17,6 +17,8 @@ func (h *authHTTP) registerAuthentikRoutes(router chi.Router, receiver *scim.Rec
 		return func(w http.ResponseWriter, r *http.Request) {
 			origin, err := normalizeOrigin("https://" + r.Host)
 			if err != nil || origin != h.canonicalOrigin || !requestUsesHTTPS(r, h.trustedProxies) {
+				_, finish := scim.WithHTTPDeadline(w, r, 10*time.Second)
+				defer finish()
 				w.WriteHeader(http.StatusForbidden)
 				return
 			}
@@ -97,12 +99,12 @@ func (h *authHTTP) registerAuthentikRoutes(router chi.Router, receiver *scim.Rec
 		}{status, affected})
 	})
 	router.Post("/api/v1/admin/scim/users/{userID}/exception", func(w http.ResponseWriter, r *http.Request) {
-		actor, ok := h.goMutation(w, r)
+		r, finish := scim.WithHTTPDeadline(w, r, 10*time.Second)
+		defer finish()
+		actor, ok := h.scimAdminMutation(w, r)
 		if !ok {
 			return
 		}
-		clearDeadline := setSCIMBodyDeadline(w)
-		defer clearDeadline()
 		var input struct {
 			Reason  string `json:"reason"`
 			Minutes int    `json:"minutes"`
@@ -122,12 +124,12 @@ func (h *authHTTP) registerAuthentikRoutes(router chi.Router, receiver *scim.Rec
 		w.WriteHeader(http.StatusNoContent)
 	})
 	router.Put("/api/v1/admin/scim/mappings", func(w http.ResponseWriter, r *http.Request) {
-		actor, ok := h.goMutation(w, r)
+		r, finish := scim.WithHTTPDeadline(w, r, 10*time.Second)
+		defer finish()
+		actor, ok := h.scimAdminMutation(w, r)
 		if !ok {
 			return
 		}
-		clearDeadline := setSCIMBodyDeadline(w)
-		defer clearDeadline()
 		var input struct {
 			scim.Mapping
 			Enabled *bool `json:"enabled"`
@@ -148,10 +150,16 @@ func (h *authHTTP) registerAuthentikRoutes(router chi.Router, receiver *scim.Rec
 	})
 }
 
-func setSCIMBodyDeadline(w http.ResponseWriter) func() {
-	controller := http.NewResponseController(w)
-	_ = controller.SetReadDeadline(time.Now().Add(10 * time.Second))
-	return func() { _ = controller.SetReadDeadline(time.Time{}) }
+func (h *authHTTP) scimAdminMutation(w http.ResponseWriter, r *http.Request) (string, bool) {
+	actor, ok := h.goMutation(w, r)
+	if !ok {
+		return "", false
+	}
+	if err := h.repositories.RequireInstanceAdministrator(r.Context(), actor); err != nil {
+		writeRepositoryError(w, err)
+		return "", false
+	}
+	return actor, true
 }
 
 func writeAuthentikState(w http.ResponseWriter, value string, age int) {

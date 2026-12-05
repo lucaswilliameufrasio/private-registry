@@ -5,12 +5,14 @@ import argparse
 import datetime
 import http.client
 import json
+import multiprocessing
 import os
 import re
 import signal
 import ssl
 import stat
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -32,8 +34,54 @@ class Incomplete(Exception):
     pass
 
 
-def expire_http_request(_signal, _frame):
-    raise Unavailable()
+def stop_reconciliation(_signal, _frame):
+    raise SystemExit(1)
+
+
+def write_worker_result(output, operation, args):
+    try:
+        result = json.dumps(operation(*args), separators=(",", ":")).encode()
+        if len(result) > MAX_REPLY:
+            raise Incomplete()
+        output.write(result)
+        output.flush()
+    except Incomplete:
+        sys.exit(2)
+    except (Unavailable, OSError):
+        sys.exit(1)
+
+
+def run_until(deadline, operation, *args):
+    if time.monotonic() >= deadline:
+        raise Unavailable()
+    # A native resolver call may not return to Python to handle an alarm.
+    # A file lets the worker finish without blocking on a full IPC pipe.
+    with tempfile.TemporaryFile() as output:
+        worker = multiprocessing.get_context("fork").Process(
+            target=write_worker_result, args=(output, operation, args),
+        )
+        try:
+            # Publish the worker PID before acting on a shutdown signal.
+            mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+            try:
+                worker.start()
+            finally:
+                signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+            worker.join(max(0, deadline - time.monotonic()))
+            if time.monotonic() >= deadline:
+                raise Unavailable()
+            if worker.exitcode == 2:
+                raise Incomplete()
+            if worker.exitcode != 0:
+                raise Unavailable()
+            output.seek(0)
+            return decode_reply(output.read(MAX_REPLY + 1))
+        finally:
+            if worker.pid is not None:
+                if worker.exitcode is None:
+                    worker.kill()
+                worker.join()
+            worker.close()
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -85,11 +133,7 @@ class HTTPS:
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
             raise Unavailable()
-        # The urllib timeout applies to each blocking operation. Cap the
-        # whole request too, including a response that keeps sending bytes.
-        previous_handler = signal.signal(signal.SIGALRM, expire_http_request)
         try:
-            signal.setitimer(signal.ITIMER_REAL, remaining)
             with self.opener.open(request, timeout=min(10, remaining)) as response:
                 if response.status == 204 and method != "GET":
                     return None
@@ -98,18 +142,24 @@ class HTTPS:
                 body = response.read(MAX_REPLY + 1)
         except (urllib.error.URLError, http.client.HTTPException, OSError) as error:
             raise Unavailable() from error
-        finally:
-            signal.setitimer(signal.ITIMER_REAL, 0)
-            signal.signal(signal.SIGALRM, previous_handler)
-        if len(body) > MAX_REPLY:
-            raise Incomplete()
-        try:
-            value = json.loads(body)
-        except (UnicodeError, ValueError) as error:
-            raise Incomplete() from error
+        value = decode_reply(body)
         if not isinstance(value, dict):
             raise Incomplete()
         return value
+
+
+class RegistryHTTPS(HTTPS):
+    def request(self, path, method="GET", value=None):
+        return run_until(self.deadline, super().request, path, method, value)
+
+
+def decode_reply(body):
+    if len(body) > MAX_REPLY:
+        raise Incomplete()
+    try:
+        return json.loads(body)
+    except (UnicodeError, ValueError, RecursionError) as error:
+        raise Incomplete() from error
 
 
 def collect(source, group_ids):
@@ -159,6 +209,14 @@ def collect(source, group_ids):
     }
 
 
+def stable_snapshot(source, groups, revision, observed):
+    snapshot = collect(source, groups)
+    if snapshot != collect(source, groups):
+        raise Incomplete()
+    snapshot.update(revision=revision, observed_at=observed)
+    return snapshot
+
+
 def reconcile(source, registry, groups):
     health = registry.request(RECONCILIATION)
     revision = health.get("revision")
@@ -166,16 +224,13 @@ def reconcile(source, registry, groups):
         raise Incomplete()
     observed = utc_now()
     try:
-        snapshot = collect(source, groups)
-        if snapshot != collect(source, groups):
-            raise Incomplete()
+        snapshot = run_until(source.deadline, stable_snapshot, source, groups, revision, observed)
     except (Unavailable, Incomplete) as error:
         registry.request(RECONCILIATION, "POST", {
             "revision": revision, "observed_at": observed,
             "code": "source_unavailable" if isinstance(error, Unavailable) else "snapshot_incomplete",
         })
         raise
-    snapshot.update(revision=revision, observed_at=observed)
     registry.request(RECONCILIATION, "PUT", snapshot)
 
 
@@ -195,7 +250,7 @@ def main():
     try:
         now = time.monotonic()
         source = HTTPS(args.authentik, read_token(args.authentik_token_file), args.authentik_ca_file, now + 75)
-        registry = HTTPS(args.registry, read_token(args.snapshot_token_file), args.registry_ca_file, now + 90)
+        registry = RegistryHTTPS(args.registry, read_token(args.snapshot_token_file), args.registry_ca_file, now + 90)
         reconcile(source, registry, groups)
     except (Unavailable, Incomplete, OSError, ValueError, AttributeError):
         print("Authentik reconciliation did not complete; inspect registry directory health and retry from a fresh revision.", file=sys.stderr)
@@ -204,4 +259,5 @@ def main():
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, stop_reconciliation)
     sys.exit(main())

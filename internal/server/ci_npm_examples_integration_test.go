@@ -177,23 +177,35 @@ func TestCINPMExamples(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(project, ".ci", "private-registry-publish.mjs"), helper, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			manifest := fmt.Sprintf(`{"name":"@fixture/%s","version":"1.0.0"}`, test.name)
+			manifest := fmt.Sprintf(`{"name":"@fixture/%s","version":"1.0.0","scripts":{"prepack":"exit 19","prepare":"exit 19","prepublishOnly":"exit 19"}}`, test.name)
 			if err := os.WriteFile(filepath.Join(project, "package.json"), []byte(manifest), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(filepath.Join(project, ".npmrc"), []byte("@fixture:registry="+origin+"/misconfigured/\n"), 0o600); err != nil {
-				t.Fatal(err)
+			const projectCredential = "synthetic-project-credential"
+			const environmentCredential = "synthetic-environment-credential"
+			authKey := fmt.Sprintf("//%s/npm/%s/%s/:_authToken=", local.Listener.Addr(), workspace.ID, test.repository)
+			badConfig := filepath.Join(t.TempDir(), "adverse-npmrc")
+			for filename, contents := range map[string]string{
+				filepath.Join(project, ".npmrc"): "@fixture:registry=" + origin + "/misconfigured/\n" + authKey + projectCredential + "\n",
+				badConfig:                        authKey + environmentCredential + "\n",
+			} {
+				if err := os.WriteFile(filename, []byte(contents), 0o600); err != nil {
+					t.Fatal(err)
+				}
 			}
 			command := exec.CommandContext(ctx, "bash", "-e", "-c", script[1].Run)
 			command.Dir = project
 			command.Env = append([]string{
 				"PATH=" + os.Getenv("PATH"), "HOME=" + project, "TMPDIR=" + project,
-				"NODE_EXTRA_CA_CERTS=" + ca, "NPM_CONFIG_GLOBALCONFIG=/dev/null", "npm_config_dry_run=true",
+				"NODE_EXTRA_CA_CERTS=" + ca, "NPM_CONFIG_GLOBALCONFIG=" + badConfig,
+				"npm_config_userconfig=" + badConfig, "npm_config_offline=true", "npm_config_dry_run=true",
+				"NPM_CONFIG_IGNORE_SCRIPTS=false",
+				"PRIVATE_REGISTRY_NPM_AUTH=" + environmentCredential,
 				"REGISTRY_ORIGIN=" + origin, "REGISTRY_WORKSPACE_ID=" + workspace.ID,
 				"REGISTRY_REPOSITORY_ID=" + test.repository,
 			}, test.env...)
 			output, err := command.CombinedOutput()
-			for _, credential := range []string{identity, requestCredential, static.Bearer, "prnw_"} {
+			for _, credential := range []string{identity, requestCredential, static.Bearer, "prnw_", projectCredential, environmentCredential} {
 				if strings.Contains(string(output), credential) {
 					t.Fatal("publication leaked a credential")
 				}

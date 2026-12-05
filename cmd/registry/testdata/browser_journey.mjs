@@ -14,9 +14,18 @@ const socket = new WebSocket(page.webSocketDebuggerUrl);
 await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject; });
 let nextID = 0;
 const pending = new Map();
+const writes = new Map();
 let acceptDialog;
 socket.onmessage = (event) => {
   const message = JSON.parse(event.data);
+  if (message.method === "Network.requestWillBeSent") {
+    const { method, url } = message.params.request;
+    const target = new URL(url);
+    if (target.origin === origin && (method === "PATCH" || method === "POST")) {
+      const key = `${method} ${target.pathname}`;
+      writes.set(key, (writes.get(key) ?? 0) + 1);
+    }
+  }
   if (message.method === "Page.javascriptDialogOpening" && acceptDialog !== undefined) {
     const accept = acceptDialog;
     acceptDialog = undefined;
@@ -33,6 +42,8 @@ const send = (method, params = {}) => new Promise((resolve, reject) => {
   pending.set(id, { resolve, reject });
   socket.send(JSON.stringify({ id, method, params }));
 });
+await send("Network.enable");
+const writeCount = (method, path) => writes.get(`${method} ${path}`) ?? 0;
 const evaluate = async (expression) => {
   const result = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true, userGesture: true });
   if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text);
@@ -171,7 +182,7 @@ await waitFor(has("funcionando"), "email delivery panel");
 await waitFor(has("Nenhuma falha"), "no failed emails");
 
 await administrationJourney({
-  step, evaluate, send, waitFor, fill, choose, submit, confirmSubmit, visit, has,
+  step, evaluate, send, waitFor, fill, choose, submit, confirmSubmit, visit, has, writeCount,
   workspaceHash, npmHash: repositoryHash, npmDocuments: [npmV1, npmV2], cargoArchive, pubArchive, fixtureDir,
 });
 

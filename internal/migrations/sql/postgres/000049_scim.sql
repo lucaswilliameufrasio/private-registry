@@ -93,6 +93,11 @@ ALTER TABLE registry_hex_releases ADD COLUMN scim_invalidated INTEGER NOT NULL D
     CHECK (scim_invalidated IN (0, 1));
 ALTER TABLE registry_generic_artifact_versions ADD COLUMN scim_invalidated INTEGER NOT NULL DEFAULT 0
     CHECK (scim_invalidated IN (0, 1));
+ALTER TABLE registry_generic_artifact_versions
+    DROP CONSTRAINT registry_generic_artifact_ver_repository_id_collection_name_key;
+CREATE UNIQUE INDEX registry_generic_artifact_versions_label_idx
+    ON registry_generic_artifact_versions (repository_id, collection_name, version_label)
+    WHERE status <> 'receiving' OR scim_invalidated = 0;
 
 -- +goose Down
 -- Forward-only: provenance, invalidations and directory audit must survive upgrades.

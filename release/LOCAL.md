@@ -46,16 +46,16 @@ desligados e não usa as configurações Go do operador.
 3. Para checar a reprodução, repita `prepare` com os mesmos insumos e um
    diretório de saída diferente; compare `SHA256SUMS` e `SHA256SUMS.sig` com
    `cmp`. Use a mesma versão de Go, Python/zlib, conteúdo dos arquivos
-    fonte, launcher, documentação e os mesmos dois tars de runtime. O
-    `build.json` registra o SHA-256 de cada tar e as versões dos pacotes APK.
-    A assinatura Ed25519 é determinística com a mesma chave. A SBOM lista
-    os módulos Go ligados, a biblioteca padrão e os pacotes APK de cada
-    imagem. Ela não inclui ferramentas do host.
+   fonte, launcher, documentação e os mesmos dois tars de runtime. O
+   `build.json` registra o SHA-256 de cada tar e as versões dos pacotes APK.
+   A assinatura Ed25519 é determinística com a mesma chave. A SBOM lista
+   os módulos Go ligados, a biblioteca padrão e os pacotes APK de cada
+   imagem. Ela não inclui ferramentas do host.
 
 4. Prepare o pacote da base local e rode o ensaio com os dois pacotes
-    verificados. Se a revisão histórica não contém o launcher, `prepare`
-    produz o manifesto legado sem empacotar um launcher de outra revisão.
-    `verify` aceita esse formato para usar o pacote como origem do ensaio.
+   verificados. Se a revisão histórica não contém o launcher, `prepare`
+   produz o manifesto legado sem empacotar um launcher de outra revisão.
+   `verify` aceita esse formato para usar o pacote como origem do ensaio.
 
    ```bash
    printf '# 0.1.0-rc.0\n\nReferência para o ensaio (e15532d).\n' > "$work/previous.md"
@@ -68,15 +68,17 @@ desligados e não usa as configurações Go do operador.
      "$work/previous" "$work/candidate"
    ```
 
-    Espere a recusa de `migrate` do candidato na rede do host sem alterações
-    nos dados, a mesma recusa dentro de um namespace se `nft` estiver
-    indisponível, `Upgrade: schema 47 -> 49`, recusa do binário anterior
-    sobre o schema 51 e `Rollback: schema 47`. O ensaio exige `/usr/bin/python3`,
-    `unshare`, `ip`, `bwrap` e `nft`. Execute a partir do host, como usuário
-    sem privilégios. Cada invocação roda num namespace descartável sem rede
-    externa. O cheque HTTP usa a única exceção TCP habilitada no allowlist
-    da fixture: seu endereço e porta de loopback. A chave mestra, o banco,
-    os snapshots e as credenciais do ensaio são descartáveis.
+   Espere duas recusas de `migrate` antes de qualquer alteração nos dados:
+   uma em uma rede descartável pertencente a outro namespace de usuário e
+   outra em um namespace compatível, mas sem `nft`. As sondas só têm acesso
+   de escrita ao diretório descartável de dados. Para os pacotes dos passos
+   acima, espere `Upgrade: schema 47 -> 51`, `Previous server refused the
+   upgraded schema.` e `Rollback: schema 47`. O ensaio exige `/usr/bin/python3`,
+   `unshare`, `ip`, `bwrap` e `nft`. Execute a partir do host, como usuário
+   sem privilégios. Cada invocação roda num namespace descartável sem rede
+   externa. O cheque HTTP usa a única exceção TCP habilitada no allowlist
+   da fixture: seu endereço e porta de loopback. A chave mestra, o banco,
+   os snapshots e as credenciais do ensaio são descartáveis.
 
 ## Runtime da imagem para `prepare`
 
@@ -178,26 +180,47 @@ de usuário do processo. Não use rede do host, `--privileged` ou um namespace
 de outra aplicação. `registry migrate` é explícito e anterior a `serve`.
 
 Para conferir o `serve` **offline** nos mesmos diretórios descartáveis,
-permita somente a conexão do cliente de smoke no loopback:
+permita somente a conexão do cliente de smoke no loopback. Use uma imagem
+cliente confiável já disponível no Docker rootless, como o `alpine:3.24`
+usado para preparar os tars. O smoke verifica se o cliente fornece o applet
+`wget` antes de iniciar o registry; o pacote do registry não precisa incluí-lo.
 
 ```bash
-printf 'tcp 127.0.0.1:8080\n' > "$keys/loopback.allow"
-container=$(docker --context rootless run --detach --pull=never --network none \
-  --cap-drop ALL --cap-add NET_ADMIN --cap-add SETPCAP --read-only \
-  --mount "type=bind,src=$data,dst=/data" \
-  --mount "type=bind,src=$keys,dst=/keys" \
-  -e REGISTRY_LISTEN_ADDRESS=127.0.0.1:8080 \
-  -e REGISTRY_CANONICAL_ORIGIN=https://registry-release.invalid \
-  -e REGISTRY_ASSET_ORIGIN=https://assets-release.invalid \
-  -e REGISTRY_TRUSTED_PROXIES=127.0.0.1 \
-  -e REGISTRY_EGRESS_ALLOWLIST=/keys/loopback.allow "$image" serve)
-docker --context rootless logs "$container" # aguarde o log "registry HTTP server listening"
-for endpoint in livez readyz; do
-  docker --context rootless exec "$container" /bin/busybox wget \
-    -S -O /dev/null "http://127.0.0.1:8080/$endpoint"
-done
-docker --context rootless stop "$container"
-docker --context rootless rm "$container"
+(
+  set -euo pipefail
+  smoke_image=$(docker --context rootless image inspect --format '{{.Id}}' alpine:3.24)
+  docker --context rootless run --rm --pull=never --network none \
+    --entrypoint /bin/busybox "$smoke_image" --list | grep -Fx wget
+
+  printf 'tcp 127.0.0.1:8080\n' > "$keys/loopback.allow"
+  container=$(docker --context rootless run --detach --pull=never --network none \
+    --cap-drop ALL --cap-add NET_ADMIN --cap-add SETPCAP --read-only \
+    --mount "type=bind,src=$data,dst=/data" \
+    --mount "type=bind,src=$keys,dst=/keys" \
+    -e REGISTRY_LISTEN_ADDRESS=127.0.0.1:8080 \
+    -e REGISTRY_CANONICAL_ORIGIN=https://registry-release.invalid \
+    -e REGISTRY_ASSET_ORIGIN=https://assets-release.invalid \
+    -e REGISTRY_TRUSTED_PROXIES=127.0.0.1 \
+    -e REGISTRY_EGRESS_ALLOWLIST=/keys/loopback.allow "$image" serve)
+  trap 'docker --context rootless stop "$container"; docker --context rootless rm "$container"' EXIT
+  timeout 20s bash -o pipefail -c '
+    until docker --context rootless logs "$1" 2>&1 | grep "registry HTTP server listening"; do
+      sleep 0.25
+    done
+  ' bash "$container" || {
+    docker --context rootless logs "$container" >&2
+    exit 1
+  }
+  for endpoint in livez readyz; do
+    response=$(docker --context rootless run --rm --pull=never --network "container:$container" \
+      --cap-drop ALL --read-only --entrypoint /bin/busybox "$smoke_image" wget \
+      -Y off -T 5 -S -O /dev/null "http://127.0.0.1:8080/$endpoint" 2>&1) || {
+        printf '%s\n' "$response" >&2
+        exit 1
+      }
+    printf '%s\n' "$response" | grep -E '^[[:space:]]*HTTP/1\.[01] 204([[:space:]]|$)'
+  done
+)
 ```
 
 Espere HTTP 204 nos dois endpoints. Para servir tráfego em outro perfil de

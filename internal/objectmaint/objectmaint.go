@@ -150,8 +150,13 @@ type CollectionReport struct {
 // Collect deletes stored objects that no table references and that are older
 // than grace. With apply false it only reports. The caller must hold the
 // offline instance and source locks, plus the durable PostgreSQL reservation
-// when applying. The grace period covers clock skew and recent writes.
+// when applying. For SQLite + S3 apply, use CollectSQLiteS3 instead. The grace
+// period covers clock skew and recent writes.
 func Collect(ctx context.Context, db *sql.DB, driver config.DatabaseDriver, store storage.Driver, now time.Time, grace time.Duration, apply bool) (CollectionReport, error) {
+	return collect(ctx, db, driver, store, now, grace, apply, nil)
+}
+
+func collect(ctx context.Context, db *sql.DB, driver config.DatabaseDriver, store storage.Driver, now time.Time, grace time.Duration, apply bool, beforeDelete func() error) (CollectionReport, error) {
 	if grace < time.Hour {
 		return CollectionReport{}, errors.New("object collection grace must be at least one hour")
 	}
@@ -183,9 +188,18 @@ func Collect(ctx context.Context, db *sql.DB, driver config.DatabaseDriver, stor
 		if !apply {
 			return nil
 		}
+		if beforeDelete != nil {
+			if err := beforeDelete(); err != nil {
+				return err
+			}
+		}
 		if err := store.Delete(ctx, object.Key); err != nil {
 			if len(report.FirstFailures) < 10 {
 				report.FirstFailures = append(report.FirstFailures, object.Key.WorkspaceID+"/"+object.Key.SHA256)
+			}
+			if beforeDelete != nil {
+				// Do not send more remote deletes after the outcome became uncertain.
+				return err
 			}
 			return context.Cause(ctx)
 		}

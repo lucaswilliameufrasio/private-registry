@@ -79,6 +79,8 @@ func (s *Receiver) Reconciliation(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Receiver) serve(w http.ResponseWriter, r *http.Request, credential [32]byte, slots chan struct{}, endpoint func(http.ResponseWriter, *http.Request) error) {
+	r, finish := WithHTTPDeadline(w, r, 20*time.Second)
+	defer finish()
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	values := r.Header.Values("Authorization")
@@ -101,17 +103,7 @@ func (s *Receiver) serve(w http.ResponseWriter, r *http.Request, credential [32]
 		writeError(w, http.StatusServiceUnavailable, "", "directory busy")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
-	defer cancel()
-	rc := http.NewResponseController(w)
-	deadline, _ := ctx.Deadline()
-	_ = rc.SetReadDeadline(deadline)
-	_ = rc.SetWriteDeadline(deadline)
-	defer func() {
-		_ = rc.SetReadDeadline(time.Time{})
-		_ = rc.SetWriteDeadline(time.Time{})
-	}()
-	if err := endpoint(w, r.WithContext(ctx)); err != nil {
+	if err := endpoint(w, r); err != nil {
 		switch {
 		case errors.Is(err, ErrInvalid):
 			writeError(w, http.StatusBadRequest, "invalidValue", "invalid or unsupported directory data")
@@ -129,6 +121,54 @@ func (s *Receiver) serve(w http.ResponseWriter, r *http.Request, credential [32]
 			writeError(w, http.StatusServiceUnavailable, "", "directory unavailable")
 		}
 	}
+}
+
+// WithHTTPDeadline bounds SCIM I/O through net/http's response finalization.
+// The server owns the deadlines again when it starts the next request.
+func WithHTTPDeadline(w http.ResponseWriter, r *http.Request, timeout time.Duration) (*http.Request, func()) {
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	deadline, _ := ctx.Deadline()
+	controller := http.NewResponseController(w)
+	_ = controller.SetReadDeadline(deadline)
+	_ = controller.SetWriteDeadline(deadline)
+	r = r.WithContext(ctx)
+	if r.ProtoMajor != 1 || r.ContentLength == 0 {
+		return r, cancel
+	}
+
+	// While the body is pending, prevent net/http from draining it before
+	// sending an early response. Restore the original headers on EOF.
+	headers := w.Header()
+	connection := headers.Values("Connection")
+	headers.Set("Connection", "close")
+	body := &scimHTTPBody{ReadCloser: r.Body, onEOF: func() {
+		headers.Del("Connection")
+		for _, value := range connection {
+			headers.Add("Connection", value)
+		}
+	}}
+	r.Body = body
+	return r, func() {
+		cancel()
+		if body.onEOF != nil {
+			// net/http may still try to drain on Body.Close after flushing.
+			_ = controller.SetReadDeadline(time.Now())
+		}
+	}
+}
+
+type scimHTTPBody struct {
+	io.ReadCloser
+	onEOF func()
+}
+
+func (b *scimHTTPBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err == io.EOF && b.onEOF != nil {
+		b.onEOF()
+		b.onEOF = nil
+	}
+	return n, err
 }
 
 func (s *Receiver) resources(w http.ResponseWriter, r *http.Request) error {

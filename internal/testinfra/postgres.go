@@ -138,29 +138,28 @@ func (p *Postgres) Stop() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	var stopErr error
-	containerWasOwned := p.containerID != ""
 	if p.containerID != "" {
 		if output, err := exec.CommandContext(ctx, "docker", "rm", "--force", "--volumes", p.containerID).CombinedOutput(); err != nil {
-			stopErr = errors.Join(stopErr, fmt.Errorf("remove owned PostgreSQL fixture: %w", safeDockerError(output)))
-			return stopErr
+			return fmt.Errorf("remove owned PostgreSQL fixture: %w", errors.Join(ctx.Err(), safeDockerError(output)))
 		}
 		p.containerID = ""
 	}
 	if p.socketDir != "" {
-		if containerWasOwned {
+		removeErr := os.RemoveAll(p.socketDir)
+		if errors.Is(removeErr, os.ErrPermission) {
+			// Only start a separate container when the mapped socket
+			// directory is actually inaccessible from the host.
 			if err := makeSocketDirectoryRemovable(ctx, p.socketDir); err != nil {
-				stopErr = errors.Join(stopErr, err)
-				return stopErr
+				return errors.Join(removeErr, err)
 			}
+			removeErr = os.RemoveAll(p.socketDir)
 		}
-		if err := os.RemoveAll(p.socketDir); err != nil {
-			stopErr = errors.Join(stopErr, fmt.Errorf("remove owned PostgreSQL socket directory: %w", err))
-		} else {
-			p.socketDir = ""
+		if removeErr != nil {
+			return fmt.Errorf("remove owned PostgreSQL socket directory: %w", removeErr)
 		}
+		p.socketDir = ""
 	}
-	return stopErr
+	return nil
 }
 
 func makeSocketDirectoryRemovable(ctx context.Context, socketDir string) error {
@@ -168,7 +167,7 @@ func makeSocketDirectoryRemovable(ctx context.Context, socketDir string) error {
 		"--user=postgres", "--mount", "type=bind,source="+socketDir+",target=/var/run/postgresql",
 		"--entrypoint", "/bin/chmod", PostgresImage, "0770", "/var/run/postgresql").CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("make owned PostgreSQL socket directory removable: %w", safeDockerError(output))
+		return fmt.Errorf("make owned PostgreSQL socket directory removable: %w", errors.Join(ctx.Err(), safeDockerError(output)))
 	}
 	return nil
 }

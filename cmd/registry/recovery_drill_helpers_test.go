@@ -15,7 +15,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -26,6 +25,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -44,40 +44,42 @@ const (
 )
 
 type recoveryDrillRegistry struct {
-	t    *testing.T
-	ctx  context.Context
-	root string
-	env  map[string]string
-	tls  drillTLSFront
+	t     *testing.T
+	ctx   context.Context
+	root  string
+	env   map[string]string
+	tls   drillTLSFront
+	proxy atomic.Pointer[httputil.ReverseProxy]
 }
 
 func newRecoveryDrillRegistry(t *testing.T, ctx context.Context, root string, backup map[string]string, driver config.DatabaseDriver) *recoveryDrillRegistry {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	address := listener.Addr().String()
-	if err := listener.Close(); err != nil {
-		t.Fatal(err)
-	}
-	front := drillTLSProxy(t, "http://"+address)
+	registry := &recoveryDrillRegistry{t: t, ctx: ctx, root: root}
+	// The canonical TLS origin survives backend restarts.
+	registry.tls = newDrillTLSFront(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxy := registry.proxy.Load()
+		if proxy == nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		proxy.ServeHTTP(w, r)
+	}))
 	for _, dir := range []string{"keys", "home"} {
 		if err := os.MkdirAll(filepath.Join(root, dir), 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
-	registry := &recoveryDrillRegistry{t: t, ctx: ctx, root: root, tls: front, env: map[string]string{
+	registry.env = map[string]string{
 		"PATH":                      os.Getenv("PATH"),
 		"HOME":                      filepath.Join(root, "home"),
-		"REGISTRY_LISTEN_ADDRESS":   address,
+		"REGISTRY_LISTEN_ADDRESS":   "127.0.0.1:0",
 		"REGISTRY_DATABASE_DRIVER":  string(driver),
 		"REGISTRY_DATA_DIR":         filepath.Join(root, "data"),
-		"REGISTRY_CANONICAL_ORIGIN": front.URL,
+		"REGISTRY_CANONICAL_ORIGIN": registry.tls.URL,
 		"REGISTRY_ASSET_ORIGIN":     "https://assets.example.invalid",
 		"REGISTRY_TRUSTED_PROXIES":  "127.0.0.1",
 		"REGISTRY_EXPERIMENTAL_NPM": "true",
-	}}
+	}
 	registry.env["REGISTRY_MASTER_KEY_FILE"] = registry.masterKey()
 	for key, value := range backup {
 		registry.env[key] = value
@@ -161,7 +163,9 @@ func (r *recoveryDrillRegistry) serve() func() {
 	r.t.Helper()
 	cmd := r.command("serve")
 	var logs bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &logs, &logs
+	addressLog := &serveAddressLog{ready: make(chan string, 1)}
+	output := io.MultiWriter(&logs, addressLog)
+	cmd.Stdout, cmd.Stderr = output, output
 	if err := cmd.Start(); err != nil {
 		r.t.Fatal(err)
 	}
@@ -177,6 +181,7 @@ func (r *recoveryDrillRegistry) serve() func() {
 			return
 		}
 		stopped = true
+		r.proxy.Store(nil)
 		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil && !errors.Is(err, os.ErrProcessDone) {
 			r.t.Errorf("signal registry: %v", err)
 		}
@@ -186,8 +191,60 @@ func (r *recoveryDrillRegistry) serve() func() {
 		}
 	}
 	r.t.Cleanup(stop)
-	waitForDrillHTTP(r.t, r.ctx, "http://"+r.env["REGISTRY_LISTEN_ADDRESS"]+"/readyz", http.StatusNoContent, done)
+	address := addressLog.wait(r.t, r.ctx, done)
+	target := "http://" + address
+	waitForDrillHTTP(r.t, r.ctx, target+"/readyz", http.StatusNoContent, done)
+	proxy := drillReverseProxy(r.t, target)
+	r.proxy.Store(proxy)
 	return stop
+}
+
+// serveAddressLog reads the CLI's structured startup message, including when
+// os/exec delivers the log across multiple writes.
+type serveAddressLog struct {
+	ready   chan string
+	pending []byte
+	found   bool
+}
+
+func (l *serveAddressLog) Write(p []byte) (int, error) {
+	if l.found {
+		return len(p), nil
+	}
+	l.pending = append(l.pending, p...)
+	for {
+		line, rest, ok := bytes.Cut(l.pending, []byte{'\n'})
+		if !ok {
+			break
+		}
+		l.pending = rest
+		var entry struct {
+			Message string `json:"msg"`
+			Address string `json:"address"`
+		}
+		if json.Unmarshal(line, &entry) == nil && entry.Message == "registry HTTP server listening" && entry.Address != "" {
+			l.pending = nil
+			l.found = true
+			l.ready <- entry.Address
+			break
+		}
+	}
+	return len(p), nil
+}
+
+func (l *serveAddressLog) wait(t *testing.T, ctx context.Context, done <-chan struct{}) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	select {
+	case address := <-l.ready:
+		return address
+	case <-done:
+		t.Fatal("registry exited before reporting its HTTP address")
+	case <-ctx.Done():
+		t.Fatalf("registry did not report its HTTP address: %v", ctx.Err())
+	}
+	return ""
 }
 
 type drillTLSFront struct{ *httptest.Server }
@@ -198,6 +255,11 @@ func (f drillTLSFront) caPEM() []byte {
 
 func drillTLSProxy(t *testing.T, target string) drillTLSFront {
 	t.Helper()
+	return newDrillTLSFront(t, drillReverseProxy(t, target))
+}
+
+func drillReverseProxy(t *testing.T, target string) *httputil.ReverseProxy {
+	t.Helper()
 	upstream, err := url.Parse(target)
 	if err != nil {
 		t.Fatal(err)
@@ -207,9 +269,14 @@ func drillTLSProxy(t *testing.T, target string) drillTLSFront {
 	transport.Proxy = nil
 	proxy.Transport = transport
 	t.Cleanup(transport.CloseIdleConnections)
+	return proxy
+}
+
+func newDrillTLSFront(t *testing.T, handler http.Handler) drillTLSFront {
+	t.Helper()
 	front := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.Header.Set("X-Forwarded-Proto", "https")
-		proxy.ServeHTTP(w, r)
+		handler.ServeHTTP(w, r)
 	}))
 	t.Cleanup(front.Close)
 	return drillTLSFront{front}

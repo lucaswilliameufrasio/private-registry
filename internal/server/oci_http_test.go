@@ -660,6 +660,11 @@ func TestOCIReviewThroughTheProtocol(t *testing.T) {
 	if response := authHTTPRequestWithCookies(f.handler, http.MethodPost, base+"/oci-reviews/"+id+"/approve", "", authTestOrigin, "registry.example", admin, ""); response.Code != http.StatusForbidden {
 		t.Fatalf("approval without CSRF: %d", response.Code)
 	}
+	restoreDirectoryDeadline := expirePublisherDirectoryDeadline(t, f.authHTTPFixture, publisher)
+	if response := manage(http.MethodPost, base+"/oci-reviews/"+id+"/approve", ""); response.Code != http.StatusConflict {
+		t.Fatalf("approval after directory deadline: %d %s", response.Code, response.Body.String())
+	}
+	restoreDirectoryDeadline()
 	if response := manage(http.MethodPost, base+"/oci-reviews/"+id+"/approve", ""); response.Code != http.StatusNoContent {
 		t.Fatalf("approve: %d %s", response.Code, response.Body.String())
 	}
@@ -671,5 +676,30 @@ func TestOCIReviewThroughTheProtocol(t *testing.T) {
 	}
 	if response := manage(http.MethodPost, base+"/oci-reviews/"+id+"/reject", ""); response.Code != http.StatusNotFound {
 		t.Fatalf("decision after approval: %d", response.Code)
+	}
+}
+
+// Set a deadline without running the sweep. Review must honor the live
+// directory decision while the publisher's persisted user row is still active.
+func expirePublisherDirectoryDeadline(t *testing.T, f authHTTPFixture, publisher string) func() {
+	t.Helper()
+	now := time.Now()
+	if _, err := f.db.Exec(`INSERT INTO registry_scim_directory
+		(singleton_id, issuer, expected_by_ms, grace_ms, reconciled_at_ms) VALUES (1, ?, ?, ?, ?)`,
+		"https://directory.example", now.Add(-2*time.Hour).UnixMilli(), time.Hour.Milliseconds(),
+		now.Add(-3*time.Hour).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.Exec(`INSERT INTO registry_scim_users
+		(user_id, external_id, username, display_name, active) VALUES (?, ?, 'scim-fixture', 'SCIM Fixture', 1)`,
+		publisher, publisher); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		t.Helper()
+		if _, err := f.db.Exec(`UPDATE registry_scim_directory SET expected_by_ms = ? WHERE singleton_id = 1`,
+			now.Add(time.Hour).UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

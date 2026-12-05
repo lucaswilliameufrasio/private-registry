@@ -264,9 +264,20 @@ func (t transaction) suspend(id string) error {
 		{`UPDATE registry_scim_users SET blocked = 1 WHERE user_id = $1`, []any{id}},
 		{`UPDATE registry_auth_sessions SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL`, []any{stamp, id}},
 		{`UPDATE registry_password_resets SET revoked_at_ms = $1 WHERE user_id = $2 AND revoked_at_ms IS NULL`, []any{t.now.UnixMilli(), id}},
-		{`UPDATE registry_generic_artifact_versions SET scim_invalidated = 1 WHERE created_by = $1 AND status = 'receiving'`, []any{id}},
-		{`UPDATE registry_generic_upload_sessions SET recovery_invalidated = 1 WHERE created_by = $1 AND artifact_version_id IN
-			(SELECT artifact_version_id FROM registry_generic_artifact_versions WHERE status = 'receiving')`, []any{id}},
+		{`UPDATE registry_generic_artifact_versions SET scim_invalidated = 1
+			WHERE status = 'receiving' AND scim_invalidated = 0 AND (created_by = $1 OR EXISTS (
+				SELECT 1 FROM registry_generic_upload_sessions s
+				WHERE s.artifact_version_id = registry_generic_artifact_versions.artifact_version_id
+					AND s.created_by = $1 AND s.status IN ('receiving', 'uploading', 'uploaded')))`, []any{id}},
+		// Expire unfinished claims and retain uploaded object references on
+		// the rejected receipts. A fresh draft must start with fresh files.
+		{`UPDATE registry_generic_upload_sessions SET recovery_invalidated = 1, upload_claim_id = NULL,
+			status = CASE WHEN status = 'uploaded' THEN 'rejected' ELSE 'expired' END, updated_at = $1
+			WHERE status IN ('receiving', 'uploading', 'uploaded') AND artifact_version_id IN
+				(SELECT artifact_version_id FROM registry_generic_artifact_versions WHERE status = 'receiving' AND scim_invalidated = 1)`, []any{stamp}},
+		{`UPDATE registry_go_upload_sessions SET recovery_invalidated = 1, upload_claim_id = NULL,
+			status = CASE WHEN status = 'uploaded' THEN 'rejected' ELSE 'expired' END
+			WHERE created_by = $1 AND status IN ('receiving', 'uploading', 'uploaded')`, []any{id}},
 		{`UPDATE registry_oci_reviews SET scim_invalidated = 1 WHERE submitted_by = $1 AND status = 'pending'`, []any{id}},
 		{`UPDATE registry_hex_releases SET scim_invalidated = 1 WHERE publisher_id = $1 AND status IN ('storing', 'pending')`, []any{id}},
 	} {
@@ -274,7 +285,7 @@ func (t transaction) suspend(id string) error {
 			return err
 		}
 	}
-	for _, table := range []string{"registry_go_upload_sessions", "registry_cargo_reservations", "registry_npm_reservations", "registry_pub_reservations", "registry_pub_native_uploads"} {
+	for _, table := range []string{"registry_cargo_reservations", "registry_npm_reservations", "registry_pub_reservations", "registry_pub_native_uploads"} {
 		if err := t.exec(`UPDATE `+table+` SET recovery_invalidated = 1 WHERE created_by = $1 AND recovery_invalidated = 0`, id); err != nil {
 			return err
 		}

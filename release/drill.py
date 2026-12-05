@@ -186,19 +186,29 @@ def check_serve(binary, data, keys, env, password):
 def check_sandbox_refusals(candidate, root, env):
     data = root / "outside-sandbox"
     data.mkdir(mode=0o700)
+    # The release binary is static. Expose no host tools or files besides the
+    # executable and the empty fixture; only /data is writable.
+    migrate = (
+        "bwrap", "--die-with-parent", "--unshare-pid", "--unshare-ipc", "--new-session",
+        "--tmpfs", "/", "--proc", "/proc", "--remount-ro", "/proc",
+        "--ro-bind", candidate, "/registry", "--bind", data, "/data",
+        "--remount-ro", "/", "--chdir", "/data", "--setenv", "PATH", "/no-tools",
+        "--", "/registry", "migrate",
+    )
     probes = (
         # Exercise a network namespace owned by a different user namespace
         # without giving the candidate a route to the host network.
         ("network namespace owned by another user namespace",
          ("unshare", "--user", "--map-root-user", "--net", "--",
-          "unshare", "--user", "--map-root-user", "--", candidate, "migrate"),
+          "unshare", "--user", "--map-root-user", "--", *migrate),
          NAMESPACE_ERROR),
-        ("missing nft", (*ISOLATE, "/usr/bin/env", f"PATH={data}", candidate, "migrate"),
+        ("missing nft", (*ISOLATE, *migrate),
          b"install egress firewall"),
     )
     for label, command, diagnostic in probes:
         result = subprocess.run(
-            command, env={**env, "REGISTRY_DATA_DIR": str(data)}, capture_output=True, timeout=15,
+            command, env={**env, "REGISTRY_DATA_DIR": "/data"},
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=15,
         )
         if (result.returncode != 1 or SANDBOX_ERROR not in result.stderr
                 or diagnostic not in result.stderr or any(data.iterdir())):
