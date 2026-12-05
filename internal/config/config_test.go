@@ -39,6 +39,25 @@ func TestLoadFromDefaultsToLoopbackAndPersistentSQLite(t *testing.T) {
 	}
 }
 
+func TestHexRequiresExplicitBoolean(t *testing.T) {
+	for _, value := range []string{"true", "false", "", "1", "TRUE"} {
+		cfg, err := LoadFrom(lookupMap(map[string]string{"REGISTRY_HEX_ENABLED": value}))
+		if value != "true" && value != "false" {
+			if err == nil {
+				t.Fatalf("invalid Hex setting %q accepted", value)
+			}
+			continue
+		}
+		if err != nil || cfg.HexEnabled != (value == "true") {
+			t.Fatalf("Hex setting %q: enabled=%v err=%v", value, cfg.HexEnabled, err)
+		}
+	}
+	cfg, err := LoadFrom(lookupMap(nil))
+	if err != nil || cfg.HexEnabled {
+		t.Fatalf("Hex should be disabled by default: %v", err)
+	}
+}
+
 func TestExperimentalPubRequiresExplicitBoolean(t *testing.T) {
 	for _, item := range []struct {
 		value   string
@@ -240,6 +259,15 @@ func TestLoadMasterKeySettingsRequiresAndResolvesFilePath(t *testing.T) {
 	}
 }
 
+func TestLoadFromAllowsEphemeralLoopbackListenAddress(t *testing.T) {
+	for _, address := range []string{"127.0.0.1:0", "[::1]:0"} {
+		cfg, err := LoadFrom(lookupMap(map[string]string{"REGISTRY_LISTEN_ADDRESS": address}))
+		if err != nil || cfg.ListenAddress != address {
+			t.Fatalf("ephemeral listen address %q: got %q, err=%v", address, cfg.ListenAddress, err)
+		}
+	}
+}
+
 func TestLoadFromRejectsInvalidConfiguration(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -252,6 +280,14 @@ func TestLoadFromRejectsInvalidConfiguration(t *testing.T) {
 		{
 			name:   "invalid port",
 			values: map[string]string{"REGISTRY_LISTEN_ADDRESS": "127.0.0.1:70000"},
+		},
+		{
+			name:   "ephemeral port on a wildcard interface",
+			values: map[string]string{"REGISTRY_LISTEN_ADDRESS": "0.0.0.0:0"},
+		},
+		{
+			name:   "ephemeral port on an unresolved hostname",
+			values: map[string]string{"REGISTRY_LISTEN_ADDRESS": "localhost:0"},
 		},
 		{
 			name:   "unsupported database",

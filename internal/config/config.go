@@ -39,11 +39,13 @@ type Config struct {
 	MaxUploadBytes          int64
 	MaxConcurrentUploads    int
 	ExperimentalPub         bool
+	HexEnabled              bool
 	ExperimentalCargo       bool
 	ExperimentalNPM         bool
 	ExperimentalOCI         bool
 	Storage                 StorageConfig
 	Muira                   MuiraConfig
+	Authentik               AuthentikConfig
 	Replication             ReplicationConfig
 	Backup                  BackupConfig
 	TrustedPublishing       TrustedPublishingConfig
@@ -298,6 +300,16 @@ func LoadFrom(lookup LookupEnv) (Config, error) {
 		return Config{}, errors.New("maximum concurrent uploads must be between 1 and 128")
 	}
 	pubEnabled := false
+	hexEnabled := false
+	if raw, ok := lookup("REGISTRY_HEX_ENABLED"); ok {
+		switch raw {
+		case "true":
+			hexEnabled = true
+		case "false":
+		default:
+			return Config{}, errors.New("REGISTRY_HEX_ENABLED must be true or false")
+		}
+	}
 	if raw, ok := lookup("REGISTRY_EXPERIMENTAL_PUB"); ok {
 		switch raw {
 		case "true":
@@ -345,6 +357,10 @@ func LoadFrom(lookup LookupEnv) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	authentikConfig, err := loadAuthentik(lookup)
+	if err != nil {
+		return Config{}, err
+	}
 	replicationConfig, err := loadReplication(lookup, driver)
 	if err != nil {
 		return Config{}, err
@@ -378,11 +394,13 @@ func LoadFrom(lookup LookupEnv) (Config, error) {
 		MaxUploadBytes:          maxUploadBytes,
 		MaxConcurrentUploads:    maxConcurrentUploads,
 		ExperimentalPub:         pubEnabled,
+		HexEnabled:              hexEnabled,
 		ExperimentalCargo:       cargoEnabled,
 		ExperimentalNPM:         npmEnabled,
 		ExperimentalOCI:         ociEnabled,
 		Storage:                 storageConfig,
 		Muira:                   muiraConfig,
+		Authentik:               authentikConfig,
 		Replication:             replicationConfig,
 		Backup:                  backupConfig,
 		TrustedPublishing:       trustedConfig,
@@ -902,6 +920,10 @@ func validateListenAddress(address string) error {
 	host, portValue, err := net.SplitHostPort(address)
 	if err != nil || host == "" {
 		return errors.New("listen address must include an explicit host and port")
+	}
+	// Allow local callers to discover a kernel-assigned port in the startup log.
+	if portValue == "0" && net.ParseIP(host).IsLoopback() {
+		return nil
 	}
 	port, err := strconv.Atoi(portValue)
 	if err != nil || port < 1 || port > 65535 {

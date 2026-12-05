@@ -115,8 +115,6 @@ func (l *Limiter) begin(ctx context.Context, buckets []bucket) (retryAfter time.
 	if err := l.validate(ctx); err != nil {
 		return 0, err
 	}
-	now := l.now().UTC().Unix()
-	cutoff := now - int64(windowDuration/time.Second)
 	tx, err := l.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, ErrUnavailable
@@ -125,6 +123,10 @@ func (l *Limiter) begin(ctx context.Context, buckets []bucket) (retryAfter time.
 	if err := lockCapacity(ctx, tx, l.driver); err != nil {
 		return 0, ErrUnavailable
 	}
+	// A waiter can observe attempts committed while it was acquiring the lock.
+	// Sample time under the lock so those attempts do not appear to be in the future.
+	now := l.now().UTC().Unix()
+	cutoff := now - int64(windowDuration/time.Second)
 	deleteExpired := "DELETE FROM registry_auth_attempt_buckets WHERE last_attempt_at <= " + bind(l.driver, 1)
 	if _, err := tx.ExecContext(ctx, deleteExpired, cutoff); err != nil {
 		return 0, ErrUnavailable

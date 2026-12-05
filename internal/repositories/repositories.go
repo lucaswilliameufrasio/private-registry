@@ -34,6 +34,7 @@ const (
 	FormatCargo   Format = "cargo"
 	FormatNPM     Format = "npm"
 	FormatPub     Format = "pub"
+	FormatHex     Format = "hex"
 	FormatOCI     Format = "oci"
 )
 
@@ -95,7 +96,7 @@ func (s *Service) EnableFormatCreation(formats ...Format) error {
 		return errors.New("repository service is required")
 	}
 	for _, format := range formats {
-		if format != FormatCargo && format != FormatNPM && format != FormatPub && format != FormatOCI {
+		if format != FormatCargo && format != FormatNPM && format != FormatPub && format != FormatOCI && format != FormatHex {
 			return ErrInvalidFormat
 		}
 	}
@@ -118,7 +119,7 @@ func (s *Service) formatCreatable(format Format) bool {
 
 func knownFormat(format Format) bool {
 	switch format {
-	case FormatGeneric, FormatGo, FormatCargo, FormatNPM, FormatPub, FormatOCI:
+	case FormatGeneric, FormatGo, FormatCargo, FormatNPM, FormatPub, FormatOCI, FormatHex:
 		return true
 	}
 	return false
@@ -613,27 +614,23 @@ func lockInstallationRow(ctx context.Context, tx *sql.Tx, driver config.Database
 }
 
 func requireActiveUser(ctx context.Context, tx *sql.Tx, driver config.DatabaseDriver, userID string) error {
-	var status string
-	err := tx.QueryRowContext(ctx,
-		"SELECT status FROM registry_users WHERE user_id = "+bind(driver, 1), userID).Scan(&status)
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && status != "active") {
-		return ErrUserUnavailable
-	}
-	if err != nil {
-		return errors.New("user status could not be checked")
-	}
-	return nil
+	return checkUserAuthority(ctx, tx, driver, userID)
 }
 
 func requireActiveUserDB(ctx context.Context, db *sql.DB, driver config.DatabaseDriver, userID string) error {
-	var status string
-	err := db.QueryRowContext(ctx,
-		"SELECT status FROM registry_users WHERE user_id = "+bind(driver, 1), userID).Scan(&status)
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && status != "active") {
-		return ErrUserUnavailable
-	}
-	if err != nil {
+	return checkUserAuthority(ctx, db, driver, userID)
+}
+
+func checkUserAuthority(ctx context.Context, queryer interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, driver config.DatabaseDriver, userID string) error {
+	var authorized bool
+	query := "SELECT EXISTS (SELECT 1 FROM registry_authorized_users WHERE user_id = " + bind(driver, 1) + ")"
+	if err := queryer.QueryRowContext(ctx, query, userID).Scan(&authorized); err != nil {
 		return errors.New("user status could not be checked")
+	}
+	if !authorized {
+		return ErrUserUnavailable
 	}
 	return nil
 }
@@ -678,12 +675,11 @@ func activeWorkspaceRole(
 	query := `SELECT memberships.role
 		FROM registry_workspace_memberships AS memberships
 		JOIN registry_workspaces AS workspaces ON workspaces.workspace_id = memberships.workspace_id
-		JOIN registry_users AS users ON users.user_id = memberships.user_id
+		JOIN registry_authorized_users AS users ON users.user_id = memberships.user_id
 		WHERE memberships.workspace_id = ` + bind(driver, 1) + `
 			AND memberships.user_id = ` + bind(driver, 2) + `
 			AND memberships.status = 'active'
-			AND workspaces.status = 'active'
-			AND users.status = 'active'`
+			AND workspaces.status = 'active'`
 	var role string
 	err := tx.QueryRowContext(ctx, query, workspaceID, userID).Scan(&role)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -708,12 +704,11 @@ func activeWorkspaceRoleDB(
 	query := `SELECT memberships.role
 		FROM registry_workspace_memberships AS memberships
 		JOIN registry_workspaces AS workspaces ON workspaces.workspace_id = memberships.workspace_id
-		JOIN registry_users AS users ON users.user_id = memberships.user_id
+		JOIN registry_authorized_users AS users ON users.user_id = memberships.user_id
 		WHERE memberships.workspace_id = ` + bind(driver, 1) + `
 			AND memberships.user_id = ` + bind(driver, 2) + `
 			AND memberships.status = 'active'
-			AND workspaces.status = 'active'
-			AND users.status = 'active'`
+			AND workspaces.status = 'active'`
 	var role string
 	err := db.QueryRowContext(ctx, query, workspaceID, userID).Scan(&role)
 	if errors.Is(err, sql.ErrNoRows) {

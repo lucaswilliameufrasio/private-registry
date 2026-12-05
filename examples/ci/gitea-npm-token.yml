@@ -1,0 +1,36 @@
+name: Publish npm to private registry
+on:
+  push:
+    tags: ['v*']
+
+jobs:
+  publish:
+    runs-on: registry-publisher
+    steps:
+      - name: Fetch release source
+        shell: bash
+        env:
+          FORGE_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          : "${FORGE_TOKEN:?missing checkout token}"
+          auth=$(printf 'x-access-token:%s' "$FORGE_TOKEN" | base64 -w0)
+          git init source
+          GIT_CONFIG_COUNT=3 \
+            GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0="Authorization: Basic $auth" \
+            GIT_CONFIG_KEY_1=http.followRedirects GIT_CONFIG_VALUE_1=false \
+            GIT_CONFIG_KEY_2=credential.helper GIT_CONFIG_VALUE_2= \
+            GIT_TERMINAL_PROMPT=0 git -C source fetch --depth=1 \
+              "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_REF"
+          test "$(git -C source rev-parse FETCH_HEAD)" = "$GITHUB_SHA" ||
+            test "$(git -C source rev-parse 'FETCH_HEAD^{commit}')" = "$GITHUB_SHA"
+          git -C source checkout --detach FETCH_HEAD
+      - name: Publish with repository-scoped token
+        shell: bash
+        working-directory: source
+        env:
+          REGISTRY_ORIGIN: ${{ vars.REGISTRY_ORIGIN }}
+          REGISTRY_WORKSPACE_ID: ${{ vars.REGISTRY_WORKSPACE_ID }}
+          REGISTRY_REPOSITORY_ID: ${{ vars.REGISTRY_REPOSITORY_ID }}
+          REGISTRY_NPM_WRITE_TOKEN: ${{ secrets.REGISTRY_NPM_WRITE_TOKEN }}
+        run: node .ci/private-registry-publish.mjs gitea-token

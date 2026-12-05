@@ -1,10 +1,11 @@
 // Drives the web interface in a real headless Chromium over the DevTools
 // Protocol, with no npm dependencies. Usage: node browser_journey.mjs
 // <devtools-port> <registry-origin> <admin-login> <admin-password>
-// <mailpit-api-url>
+// <mailpit-api-url> <fixture-dir> <npm-document-v1> <npm-document-v2> <cargo-archive> <pub-archive>
 import crypto from "node:crypto";
+import { administrationJourney } from "./browser_administration.mjs";
 
-const [port, origin, login, password, mailpit] = process.argv.slice(2);
+const [port, origin, login, password, mailpit, fixtureDir, npmV1, npmV2, cargoArchive, pubArchive] = process.argv.slice(2);
 const step = (name) => console.log("step:", name);
 
 const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
@@ -13,8 +14,23 @@ const socket = new WebSocket(page.webSocketDebuggerUrl);
 await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject; });
 let nextID = 0;
 const pending = new Map();
+const writes = new Map();
+let acceptDialog;
 socket.onmessage = (event) => {
   const message = JSON.parse(event.data);
+  if (message.method === "Network.requestWillBeSent") {
+    const { method, url } = message.params.request;
+    const target = new URL(url);
+    if (target.origin === origin && (method === "PATCH" || method === "POST")) {
+      const key = `${method} ${target.pathname}`;
+      writes.set(key, (writes.get(key) ?? 0) + 1);
+    }
+  }
+  if (message.method === "Page.javascriptDialogOpening" && acceptDialog !== undefined) {
+    const accept = acceptDialog;
+    acceptDialog = undefined;
+    send("Page.handleJavaScriptDialog", { accept }).catch((error) => { throw error; });
+  }
   if (message.id && pending.has(message.id)) {
     const { resolve, reject } = pending.get(message.id);
     pending.delete(message.id);
@@ -26,6 +42,8 @@ const send = (method, params = {}) => new Promise((resolve, reject) => {
   pending.set(id, { resolve, reject });
   socket.send(JSON.stringify({ id, method, params }));
 });
+await send("Network.enable");
+const writeCount = (method, path) => writes.get(`${method} ${path}`) ?? 0;
 const evaluate = async (expression) => {
   const result = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true, userGesture: true });
   if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text);
@@ -37,13 +55,22 @@ const waitFor = async (expression, what, timeout = 15000) => {
     if (await evaluate(expression).catch(() => false)) return;
     await new Promise((r) => setTimeout(r, 100));
   }
-  const text = await evaluate("location.hash + \"\\n\" + document.body.innerText").catch(() => "");
+  const text = await evaluate("location.hash + '\\n' + document.body.innerText + '\\nLast message: ' + document.getElementById('toast').textContent").catch(() => "");
   throw new Error(`timed out waiting for ${what}; page shows:\n${text}`);
 };
 const text = () => evaluate("document.getElementById('app').innerText + '\\n' + document.getElementById('toast').innerText");
 const fill = (name, value) => evaluate(`(() => { const el = document.querySelector('[name=${JSON.stringify(name)}]'); el.value = ${JSON.stringify(value)}; el.dispatchEvent(new Event('input', {bubbles:true})); return true; })()`);
-const choose = (name, value) => evaluate(`(() => { const el = document.querySelector('select[name=${JSON.stringify(name)}]'); el.value = ${JSON.stringify(value)}; return el.value === ${JSON.stringify(value)}; })()`);
+const choose = (name, value) => evaluate(`(() => { const el = document.querySelector('select[name=${JSON.stringify(name)}]'); el.value = ${JSON.stringify(value)}; if (el.selectedIndex < 0) throw new Error('missing option'); el.dispatchEvent(new Event('change', {bubbles:true})); })()`);
 const submit = (label) => evaluate(`(() => { const b = [...document.querySelectorAll('button')].find((b) => b.textContent.trim() === ${JSON.stringify(label)}); if (!b) throw new Error('no button ' + ${JSON.stringify(label)}); b.click(); return true; })()`);
+const confirmSubmit = async (label, accept = true) => {
+  acceptDialog = accept;
+  try {
+    await submit(label);
+    if (acceptDialog !== undefined) throw new Error(`no confirmation for ${label}`);
+  } finally {
+    acceptDialog = undefined;
+  }
+};
 const visit = async (hash) => { await evaluate(`location.hash = ${JSON.stringify(hash)}`); await new Promise((r) => setTimeout(r, 300)); };
 const has = (fragment) => `document.body.innerText.includes(${JSON.stringify(fragment)})`;
 function totp(secretBase32) {
@@ -153,6 +180,11 @@ await visit("#/admin");
 await waitFor(has("Política atual"), "admin page");
 await waitFor(has("funcionando"), "email delivery panel");
 await waitFor(has("Nenhuma falha"), "no failed emails");
+
+await administrationJourney({
+  step, evaluate, send, waitFor, fill, choose, submit, confirmSubmit, visit, has, writeCount,
+  workspaceHash, npmHash: repositoryHash, npmDocuments: [npmV1, npmV2], cargoArchive, pubArchive, fixtureDir,
+});
 
 step("confirm an email address from the emailed link");
 await visit("#/account");

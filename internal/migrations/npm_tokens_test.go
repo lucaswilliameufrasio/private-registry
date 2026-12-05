@@ -35,7 +35,7 @@ func exerciseNPMTokenMigration(t *testing.T, ctx context.Context, db *sql.DB, cf
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := migrationFS(t, "sql/sqlite/000001_installation.sql", string(first)).(fstest.MapFS)
+	old := preHexMigrationFS(t, "sql/sqlite/000001_installation.sql", string(first)).(fstest.MapFS)
 	delete(old, "sql/sqlite/000027_npm_write_tokens.sql")
 	delete(old, "sql/postgres/000027_npm_write_tokens.sql")
 	delete(old, "sql/sqlite/000028_npm_reservations.sql")
@@ -83,7 +83,7 @@ func exerciseNPMTokenMigration(t *testing.T, ctx context.Context, db *sql.DB, cf
 	}
 	if !fail {
 		report, err := Migrate(ctx, db, cfg)
-		if err != nil || report.CurrentVersion != 47 || len(report.AppliedVersions) != 21 || report.AppliedVersions[0] != 27 || report.AppliedVersions[1] != 28 || report.AppliedVersions[2] != 29 || report.AppliedVersions[3] != 30 || report.AppliedVersions[4] != 31 || report.AppliedVersions[5] != 32 || report.AppliedVersions[6] != 33 || report.AppliedVersions[7] != 34 || report.AppliedVersions[8] != 35 || report.AppliedVersions[9] != 36 || report.AppliedVersions[10] != 37 || report.AppliedVersions[11] != 38 || report.AppliedVersions[12] != 39 || report.AppliedVersions[13] != 40 || report.AppliedVersions[14] != 41 || report.AppliedVersions[15] != 42 || report.AppliedVersions[16] != 43 || report.AppliedVersions[17] != 44 || report.AppliedVersions[18] != 45 || report.AppliedVersions[19] != 46 || report.AppliedVersions[20] != 47 {
+		if err != nil || !appliedMigrationRange(report, 27) {
 			t.Fatalf("v27–v30 upgrade failed: %+v err=%v", report, err)
 		}
 		if err := VerifyCurrent(ctx, db, cfg.DatabaseDriver, report.InstallationID); err != nil {

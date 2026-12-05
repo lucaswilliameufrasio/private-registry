@@ -28,13 +28,14 @@ var (
 )
 
 type RepositoryGrant struct {
-	ID           string
-	RepositoryID string
-	WorkspaceID  string
-	UserID       string
-	Role         GrantRole
-	GrantedBy    string
-	GrantedAt    time.Time
+	ID            string
+	RepositoryID  string
+	WorkspaceID   string
+	UserID        string
+	Role          GrantRole
+	GrantedBy     string
+	GrantedAt     time.Time
+	SCIMMappingID string
 }
 
 // GrantRepositoryRole creates an explicit role grant for an active workspace
@@ -109,7 +110,7 @@ func (s *Service) GrantRepositoryRole(
 			WHERE workspace_id = ` + bind(s.driver, 1) + `
 				AND repository_id = ` + bind(s.driver, 2) + `
 				AND user_id = ` + bind(s.driver, 3) + `
-				AND role = ` + bind(s.driver, 4) + ` AND revoked_at IS NULL`
+				AND role = ` + bind(s.driver, 4) + ` AND revoked_at IS NULL AND scim_mapping_id IS NULL`
 		var grantID string
 		var grantedBy string
 		var grantedAt string
@@ -216,7 +217,7 @@ func (s *Service) RevokeRepositoryRole(
 			WHERE workspace_id = ` + bind(s.driver, 1) + `
 				AND repository_id = ` + bind(s.driver, 2) + `
 				AND user_id = ` + bind(s.driver, 3) + `
-				AND role = ` + bind(s.driver, 4) + ` AND revoked_at IS NULL`
+				AND role = ` + bind(s.driver, 4) + ` AND revoked_at IS NULL AND scim_mapping_id IS NULL`
 		var grantID string
 		err = tx.QueryRowContext(ctx, query, workspaceID, repositoryID, targetID, string(role)).Scan(&grantID)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -299,16 +300,16 @@ func (s *Service) ListRepositoryGrants(
 	query := `WITH actor_authority AS (
 		SELECT 1
 		FROM registry_workspace_memberships AS actor_memberships
-		JOIN registry_users AS actor_users ON actor_users.user_id = actor_memberships.user_id
+		JOIN registry_authorized_users AS actor_users ON actor_users.user_id = actor_memberships.user_id
 		JOIN registry_workspaces AS actor_workspaces ON actor_workspaces.workspace_id = actor_memberships.workspace_id
 		WHERE actor_memberships.workspace_id = ` + bind(s.driver, 1) + `
 			AND actor_memberships.user_id = ` + bind(s.driver, 2) + `
 			AND actor_memberships.status = 'active'
-			AND actor_workspaces.status = 'active' AND actor_users.status = 'active'
+			AND actor_workspaces.status = 'active'
 			AND actor_memberships.role IN ('owner', 'administrator')
 	)
 	SELECT grants.grant_id, grants.repository_id, grants.workspace_id,
-		grants.user_id, grants.role, grants.granted_by, grants.granted_at
+		grants.user_id, grants.role, grants.granted_by, grants.granted_at, COALESCE(grants.scim_mapping_id, '')
 		FROM registry_repository_grants AS grants
 		JOIN registry_repositories AS repositories
 			ON repositories.repository_id = grants.repository_id
@@ -316,12 +317,12 @@ func (s *Service) ListRepositoryGrants(
 		JOIN registry_workspace_memberships AS memberships
 			ON memberships.workspace_id = grants.workspace_id AND memberships.user_id = grants.user_id
 		JOIN registry_workspaces AS workspaces ON workspaces.workspace_id = grants.workspace_id
-		JOIN registry_users AS users ON users.user_id = grants.user_id
+		JOIN registry_authorized_users AS users ON users.user_id = grants.user_id
 		WHERE grants.workspace_id = ` + bind(s.driver, 3) + `
 			AND grants.repository_id = ` + bind(s.driver, 4) + `
 			AND grants.revoked_at IS NULL
 			AND repositories.status = 'active'
-			AND memberships.status = 'active' AND workspaces.status = 'active' AND users.status = 'active'
+			AND memberships.status = 'active' AND workspaces.status = 'active'
 			AND EXISTS (SELECT 1 FROM actor_authority)`
 	args := []any{workspaceID, actorID, workspaceID, repositoryID}
 	if afterGrantID != "" {
@@ -342,7 +343,7 @@ func (s *Service) ListRepositoryGrants(
 		var role string
 		var grantedAt string
 		if err := rows.Scan(&grant.ID, &grant.RepositoryID, &grant.WorkspaceID,
-			&grant.UserID, &role, &grant.GrantedBy, &grantedAt); err != nil {
+			&grant.UserID, &role, &grant.GrantedBy, &grantedAt, &grant.SCIMMappingID); err != nil {
 			return nil, false, errors.New("repository grant record is invalid")
 		}
 		parsedGrant, err := parseRepositoryGrant(
@@ -351,6 +352,7 @@ func (s *Service) ListRepositoryGrants(
 		if err != nil {
 			return nil, false, errors.New("repository grant record is invalid")
 		}
+		parsedGrant.SCIMMappingID = grant.SCIMMappingID
 		grants = append(grants, parsedGrant)
 	}
 	if err := rows.Err(); err != nil {
@@ -409,7 +411,7 @@ func (s *Service) HasRepositoryGrant(
 		JOIN registry_workspace_memberships AS memberships
 			ON memberships.workspace_id = grants.workspace_id AND memberships.user_id = grants.user_id
 		JOIN registry_workspaces AS workspaces ON workspaces.workspace_id = grants.workspace_id
-		JOIN registry_users AS users ON users.user_id = grants.user_id
+		JOIN registry_authorized_users AS users ON users.user_id = grants.user_id
 		WHERE grants.user_id = ` + bind(s.driver, 1) + `
 			AND grants.workspace_id = ` + bind(s.driver, 2) + `
 			AND grants.repository_id = ` + bind(s.driver, 3) + `
@@ -418,7 +420,6 @@ func (s *Service) HasRepositoryGrant(
 			AND repositories.status = 'active'
 			AND memberships.status = 'active'
 			AND workspaces.status = 'active'
-			AND users.status = 'active'
 	)`
 	var found bool
 	if err := s.db.QueryRowContext(ctx, query, userID, workspaceID, repositoryID, string(role)).Scan(&found); err != nil {
