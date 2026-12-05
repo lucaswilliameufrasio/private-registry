@@ -22,11 +22,11 @@ A instalação nunca tem a identidade: o servidor não consegue ler os próprios
 - **Não inclui** chave mestra, arquivos de segredo nem configuração. Sem a chave mestra, segredos de TOTP não podem ser abertos: guarde-a separadamente.
 - **Credenciais voltam como estavam** no backup; revogue de novo o que foi revogado depois.
 - **Agendamento** é do operador (cron/systemd timer). Não há alerta de falha além do código de saída e dos logs.
-- **Um executor por bucket**: dois `backup` simultâneos no mesmo destino podem interferir na retenção.
-- A coleta offline de objetos (ADR 0047) não deve rodar ao mesmo tempo que um backup: ela apaga objetos que o backup em curso pode tentar ler, e o backup falha (não fica corrompido).
+- **Um executor por bucket:** `backup` cria `.registry-backup.lock` na raiz, inclusive quando os executores usam prefixos diferentes. O provedor deve respeitar criação exclusiva (`If-None-Match`) e exclusão condicional por ETag (`If-Match`); autorize o acesso à chave de trava. Não configure expiração automática para ela.
+- Após interrupção ou operação de resultado desconhecido, a trava pode permanecer. Antes de liberar manualmente, suspenda os agendadores de todos os hosts, confirme que nenhum escritor ou operação do provedor permanece em andamento e verifique o último backup completo. Remova apenas a trava inspecionada, condicionando a exclusão ao mesmo ETag. Se não puder confirmar a inatividade, preserve a trava.
 - `pg_dump`/`pg_restore` acessam o banco por fora da política de saída do registry; conexões TCP dependem da configuração do próprio libpq. DSNs com aspas não são aceitos (use DSN em URL).
-- Objetos são lidos inteiros em memória na verificação e na restauração (até 1 GiB por objeto).
-- Apenas Floci foi exercitado como bucket.
+- A verificação decifra e calcula o SHA-256 em fluxo. O restore mantém em disco um objeto decifrado por vez e só o entrega ao storage depois da verificação. Reserve espaço para o staging e para o destino. No teste local `TestRestoreAtObjectLimit`, com corpo S3 sintético e destino filesystem, restaurar um objeto de 1 GiB levou 4,27 s, incluindo a geração do objeto, com RSS máximo de 32 MiB. Não é uma medida de desempenho de rede ou de bucket real.
+- Apenas Floci foi exercitado como bucket. Em Floci 2.1.0, `scripts/check-s3-conditions.sh` constatou que `DeleteObject` aceitou `If-Match` com ETag incorreto. O emulador serve aos testes de backup, mas **não passou na qualificação da trava para produção**. Não presuma que uma exclusão condicional protege contra a remoção de uma trava substituída em um destino que ignora a condição.
 
 ## Evidência
 

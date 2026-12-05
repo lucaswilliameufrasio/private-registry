@@ -6,7 +6,7 @@ Esta página diz o que foi comprovado, o que não foi e o que fazer se você dec
 
 ## O que foi comprovado
 
-Tudo abaixo foi verificado localmente: build, `go vet`, testes unitários e de integração repetidos três vezes e uma rodada com o race detector.
+As evidências abaixo vêm de ensaios locais em diferentes revisões de desenvolvimento. A validação integral de um candidato deve ser repetida no checkout daquele candidato (`make verify-release`).
 
 - **Clientes reais contra o `serve`:** `cargo`, `npm`, `dart pub`, `go` e ORAS publicando e baixando pacotes, com storage em disco e em S3 compatível (Floci).
 - **Bancos:** SQLite e PostgreSQL reais, incluindo migrações, backups cifrados, verificação e restauração.
@@ -22,19 +22,20 @@ Tudo abaixo foi verificado localmente: build, `go vet`, testes unitários e de i
   - OIDC real do GitHub Actions;
   - envio real por Sabiá, Resend e MillionSend.
 
-  Todos foram testados contra simuladores locais.
-- **Docker e containerd** com OCI (só ORAS foi usado).
+  Os testes locais exercitam os protocolos com fixtures. Em particular, o Floci 2.1.0 aceitou uma exclusão com ETag incorreto e falhou no [teste das condições exigidas para a trava de backup](../scripts/check-s3-conditions.sh). Antes de usar a retenção, valide essas condições no bucket de teste do provedor escolhido.
+- **OCI:** Docker rootless fez push e pull de uma imagem sintética de uma camada. Um containerd 2.4.2 independente recusou acesso anônimo e conferiu os bytes de um manifest Docker schema 2 e de sua configuração. Desempacotamento e execução pelo containerd, Buildx e imagens multiplataforma continuam sem qualificação.
 - **Outros navegadores e autenticadores:** Safari, Firefox e chaves físicas para passkeys.
 - **Hardware arm64 real.** A replicação do SQLite não roda em arm64.
-- **Mais de uma instância** com os mesmos dados não é suportado. A trava no diretório de dados só impede duas instâncias no mesmo host; com PostgreSQL compartilhado entre hosts, nada impede.
-- **Desempenho:** não há benchmark nem teste de carga.
+- **Uma instância ativa.** Além da trava local, `serve` com PostgreSQL mantém uma conexão dedicada com trava de sessão no banco. Outra instância usando o mesmo banco é recusada antes de abrir a porta HTTP. Reserve uma conexão além do pool e use conexão direta ou um pooler com afinidade de sessão. Se não conseguir confirmar a trava, o servidor encerra. A detecção é periódica; isso não oferece alta disponibilidade nem exclusão instantânea durante uma partição de rede.
+- **Desempenho:** nas [medições locais de npm](capacity.md), três rodadas com dois publicadores, dois leitores e backup para S3 simulado completaram 600 publicações e 4.346 leituras sem erros após a correção do limitador de autenticação. O ensaio não determina o teto de capacidade de produção.
 - **Segurança:** não houve auditoria externa nem teste de intrusão. O modelo de ameaças em [threat-model.md](threat-model.md) é um rascunho.
 
 ## O que falta para a 1.0
 
-- **Formatos e identidade:** adapter Hex e SCIM contínuo.
-- **Rede:** bloqueio de saída de rede para todo o processo. Hoje cada integração tem a sua lista de redes permitidas.
-- **Versionamento:** versões publicadas, política de atualização e notas de mudança.
+- **Hex:** o [adapter opt-in](hex.md) foi exercitado com SQLite e PostgreSQL 18.6. Após remover a origem, o ensaio restaurou o banco e três tarballs do Floci; o Mix com Hex 2.5.1 e cache vazio consumiu os pacotes aprovados usando a chave fixada antes da perda. O ensaio não cobriu S3 real nem a troca de DNS.
+- **Identidade:** no [ensaio local com Authentik 2026.8.3](authentik-scim.md), o login OIDC passou após a primeira reconciliação. Remover um grupo retirou apenas a leitura correspondente (`403` em 0,776 s); desativar a conta invalidou a sessão existente (`401` em 1,401 s). São observações de uma execução. O ensaio com o provedor real não cobriu a carência por indisponibilidade nem o sandbox do executável.
+- **Rede:** a [política de saída do processo e seus filhos](egress-sandbox.md) requer namespaces Linux. O caminho com provedores externos ainda não foi qualificado.
+- **Versionamento:** há [preparação de candidato local](../release/LOCAL.md), notas e [política de atualização](../release/UPDATE-POLICY.md). A assinatura com chave efêmera do ensaio não constitui uma release pública; falta estabelecer a distribuição e a chave de confiança do projeto.
 - **Validação:** testes contra os provedores reais listados acima e numa matriz de plataformas.
 
 O acompanhamento está em [roadmap.md](roadmap.md).
@@ -49,8 +50,9 @@ O acompanhamento está em [roadmap.md](roadmap.md).
    - Faça uma restauração de teste num diretório vazio antes de confiar neles.
    - Guarde a identidade `age` fora do servidor.
 5. **Atualizações.** As migrações só avançam e não têm volta. Antes de atualizar o binário:
-   - faça e verifique um backup;
-   - pare o `serve` e rode `registry migrate`;
+   - pare o `serve` e confirme que as publicações em andamento terminaram;
+   - faça e verifique o backup final com o serviço parado;
+   - rode `registry migrate`;
    - suba de novo.
 
    Fixe o commit que está rodando.

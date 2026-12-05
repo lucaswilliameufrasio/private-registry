@@ -30,6 +30,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -61,6 +62,7 @@ type Bucket struct {
 	Client *s3.Client
 	Name   string
 	Prefix string
+	lock   *bucketLock
 }
 
 func (b Bucket) key(parts ...string) string {
@@ -72,11 +74,15 @@ func (b Bucket) key(parts ...string) string {
 }
 
 func (b Bucket) put(ctx context.Context, key string, body io.ReadSeeker, size int64, exclusive bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	input := &s3.PutObjectInput{Bucket: aws.String(b.Name), Key: aws.String(key), Body: body, ContentLength: aws.Int64(size)}
 	if exclusive {
 		input.IfNoneMatch = aws.String("*")
 	}
-	_, err := b.Client.PutObject(ctx, input)
+	_, err := b.Client.PutObject(ctx, input, noMutationRetry)
+	b.lock.recordMutation(err)
 	return err
 }
 
@@ -115,7 +121,11 @@ func (b Bucket) list(ctx context.Context, prefix string) (map[string]int64, erro
 }
 
 func (b Bucket) delete(ctx context.Context, key string) error {
-	_, err := b.Client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(b.Name), Key: aws.String(key)})
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	_, err := b.Client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(b.Name), Key: aws.String(key)}, noMutationRetry)
+	b.lock.recordMutation(err)
 	return err
 }
 
@@ -164,8 +174,9 @@ type Report struct {
 	Removed         []string
 }
 
-// Run creates one backup and then applies retention.
-func Run(ctx context.Context, options Options) (Report, error) {
+// Run creates one backup and then applies retention under a bucket-wide lock.
+// The caller must keep offline collection of the source objects excluded.
+func Run(ctx context.Context, options Options) (_ Report, err error) {
 	if options.DB == nil || options.Store == nil || options.Bucket.Client == nil || options.Recipient == nil || options.Retain < 1 || options.Staging == "" {
 		return Report{}, errors.New("backup options are invalid")
 	}
@@ -175,6 +186,12 @@ func Run(ctx context.Context, options Options) (Report, error) {
 	if info, err := os.Lstat(options.Staging); err != nil || !info.IsDir() || info.Mode().Perm()&0o077 != 0 {
 		return Report{}, errors.New("backup staging directory must be private")
 	}
+	lock, err := acquireBucketLock(ctx, options.Bucket)
+	if err != nil {
+		return Report{}, err
+	}
+	defer func() { err = errors.Join(err, context.Cause(ctx), lock.release(ctx)) }()
+	options.Bucket.lock = lock
 	now := options.Now
 	if now.IsZero() {
 		now = time.Now()
@@ -225,7 +242,7 @@ func Run(ctx context.Context, options Options) (Report, error) {
 		return Report{}, errors.New("database driver is not supported")
 	}
 
-	digest, size, err := fileDigest(plaintextPath)
+	digest, size, err := fileDigest(ctx, plaintextPath)
 	if err != nil {
 		return Report{}, err
 	}
@@ -259,22 +276,25 @@ func Run(ctx context.Context, options Options) (Report, error) {
 	}
 	report.Objects = len(manifest.Objects)
 
-	encrypted, err := encryptFile(plaintextPath, options.Staging, options.Recipient)
+	encrypted, err := encryptFile(ctx, plaintextPath, options.Staging, options.Recipient)
 	if err != nil {
 		return Report{}, err
 	}
 	defer os.Remove(encrypted)
-	if err := uploadFile(ctx, options.Bucket, options.Bucket.key("backups", manifest.ID, "database.age"), encrypted); err != nil {
+	if err := uploadFile(ctx, options.Bucket, options.Bucket.key("backups", manifest.ID, "database.age"), encrypted, true); err != nil {
 		return Report{}, fmt.Errorf("encrypted database could not be uploaded: %w", err)
 	}
 	document, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
 		return Report{}, errors.New("backup manifest could not be encoded")
 	}
+	if len(document) > maxManifestBytes {
+		return Report{}, errors.New("backup manifest exceeds its size limit")
+	}
 	if err := options.Bucket.put(ctx, options.Bucket.key("backups", manifest.ID, "manifest.json"), bytes.NewReader(document), int64(len(document)), true); err != nil {
 		return Report{}, fmt.Errorf("backup manifest could not be uploaded: %w", err)
 	}
-	removed, err := applyRetention(ctx, options.Bucket, options.Retain)
+	removed, err := applyRetention(ctx, options.Bucket, options.Retain, manifest.ID)
 	report.Removed = removed
 	if err != nil {
 		return report, fmt.Errorf("backup %s completed but retention failed: %w", manifest.ID, err)
@@ -322,20 +342,20 @@ func backupObject(ctx context.Context, options Options, present map[string]int64
 		_ = stage.Close()
 		return 0, false, errors.New("object could not be encrypted")
 	}
-	if _, err := io.Copy(sealed, reader); err != nil {
+	if _, err := io.Copy(sealed, contextReader{ctx, reader}); err != nil {
 		_ = stage.Close()
 		return 0, false, errors.New("object could not be encrypted")
 	}
 	if err := errors.Join(sealed.Close(), stage.Close()); err != nil {
 		return 0, false, errors.New("object could not be encrypted")
 	}
-	if err := uploadFile(ctx, options.Bucket, remote, stage.Name()); err != nil {
+	if err := uploadFile(ctx, options.Bucket, remote, stage.Name(), false); err != nil {
 		return 0, false, fmt.Errorf("object %s/%s could not be uploaded: %w", key.WorkspaceID, key.SHA256, err)
 	}
 	return info.Size, true, nil
 }
 
-func uploadFile(ctx context.Context, bucket Bucket, key, path string) error {
+func uploadFile(ctx context.Context, bucket Bucket, key, path string, exclusive bool) error {
 	file, err := os.Open(path)
 	if err != nil {
 		return err
@@ -345,10 +365,10 @@ func uploadFile(ctx context.Context, bucket Bucket, key, path string) error {
 	if err != nil {
 		return err
 	}
-	return bucket.put(ctx, key, file, info.Size(), false)
+	return bucket.put(ctx, key, file, info.Size(), exclusive)
 }
 
-func encryptFile(path, staging string, recipient age.Recipient) (string, error) {
+func encryptFile(ctx context.Context, path, staging string, recipient age.Recipient) (string, error) {
 	input, err := os.Open(path)
 	if err != nil {
 		return "", errors.New("database dump could not be read")
@@ -360,7 +380,7 @@ func encryptFile(path, staging string, recipient age.Recipient) (string, error) 
 	}
 	sealed, err := age.Encrypt(output, recipient)
 	if err == nil {
-		_, err = io.Copy(sealed, input)
+		_, err = io.Copy(sealed, contextReader{ctx, input})
 		err = errors.Join(err, sealed.Close())
 	}
 	err = errors.Join(err, output.Sync(), output.Close())
@@ -371,18 +391,30 @@ func encryptFile(path, staging string, recipient age.Recipient) (string, error) 
 	return output.Name(), nil
 }
 
-func fileDigest(path string) (string, int64, error) {
+func fileDigest(ctx context.Context, path string) (string, int64, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return "", 0, errors.New("database dump could not be read")
 	}
 	defer file.Close()
 	hash := sha256.New()
-	size, err := io.Copy(hash, file)
+	size, err := io.Copy(hash, contextReader{ctx, file})
 	if err != nil {
 		return "", 0, errors.New("database dump could not be read")
 	}
 	return hex.EncodeToString(hash.Sum(nil)), size, nil
+}
+
+type contextReader struct {
+	ctx context.Context
+	io.Reader
+}
+
+func (r contextReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.Reader.Read(p)
 }
 
 func sqliteOnlineBackup(ctx context.Context, db *sql.DB, destination string) (err error) {
@@ -582,7 +614,9 @@ func postgresDump(ctx context.Context, db *sql.DB, dsn, pgDump, destination stri
 	if err != nil {
 		return "", nil, errors.New("database staging file could not be opened")
 	}
-	dumpErr := postgresTool(ctx, pgDump, dsn, &limitedWriter{writer: output, remaining: maxDumpBytes}, nil, "--format=custom", "--no-owner", "--no-acl", "--no-password", "--snapshot="+snapshot)
+	// The operation journal coordinates live processes, which do not move
+	// with a backup into an isolated target. Keep its schema, not its rows.
+	dumpErr := postgresTool(ctx, pgDump, dsn, &limitedWriter{writer: output, remaining: maxDumpBytes}, nil, "--format=custom", "--no-owner", "--no-acl", "--no-password", "--exclude-table-data=registry_object_operation_runs", "--snapshot="+snapshot)
 	if err := errors.Join(dumpErr, output.Sync(), output.Close()); err != nil {
 		return "", nil, err
 	}
@@ -600,6 +634,10 @@ func ListBackups(ctx context.Context, bucket Bucket) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("backups could not be listed: %w", err)
 	}
+	return completeBackupIDs(bucket, found), nil
+}
+
+func completeBackupIDs(bucket Bucket, found map[string]int64) []string {
 	var ids []string
 	prefix := bucket.key("backups") + "/"
 	for key := range found {
@@ -609,44 +647,67 @@ func ListBackups(ctx context.Context, bucket Bucket) ([]string, error) {
 		}
 	}
 	sort.Sort(sort.Reverse(sort.StringSlice(ids)))
-	return ids, nil
+	return ids
 }
 
-// applyRetention keeps the newest retain complete backups, deletes the
-// others, then deletes objects that no remaining manifest lists. Incomplete
-// backups (no manifest) older than a day are removed too.
-func applyRetention(ctx context.Context, bucket Bucket, retain int) ([]string, error) {
-	ids, err := ListBackups(ctx, bucket)
-	if err != nil {
-		return nil, err
-	}
-	keep := make(map[string]struct{})
-	for index, id := range ids {
-		if index < retain {
-			keep[id] = struct{}{}
-		}
-	}
+// applyRetention keeps the just-published backup and the newest remaining
+// backups up to retain. It then deletes unreferenced objects and incomplete
+// backups older than a day.
+func applyRetention(ctx context.Context, bucket Bucket, retain int, published string) ([]string, error) {
 	all, err := bucket.list(ctx, "backups/")
 	if err != nil {
 		return nil, err
 	}
-	prefix := bucket.key("backups") + "/"
+	if _, visible := all[bucket.key("backups", published, "manifest.json")]; !visible {
+		return nil, errors.New("the published backup is missing from the bucket listing; retention did not delete anything")
+	}
+	ids := completeBackupIDs(bucket, all)
+	// IDs use wall time and a random suffix. Neither clock skew nor two
+	// backups in one second should evict the backup this call just published.
+	publishedIndex := slices.Index(ids, published)
+	if publishedIndex < 0 {
+		return nil, errors.New("the published backup ID is invalid; retention did not delete anything")
+	}
+	copy(ids[1:publishedIndex+1], ids[:publishedIndex])
+	ids[0] = published
+	keep := make(map[string]struct{})
+	listed := make(map[string]struct{})
+	cut := min(retain, len(ids))
+	for _, id := range ids[:cut] {
+		keep[id] = struct{}{}
+		manifest, err := readManifest(ctx, bucket, id)
+		if err != nil {
+			return nil, fmt.Errorf("retained backup %s is unreadable; retention did not delete anything: %w", id, err)
+		}
+		for _, object := range manifest.Objects {
+			listed[bucket.key("objects", object.WorkspaceID, object.SHA256+".age")] = struct{}{}
+		}
+	}
+	objects, err := bucket.list(ctx, "objects/")
+	if err != nil {
+		return nil, err
+	}
+
 	var removed []string
-	removedSet := make(map[string]bool)
+	// Unpublish expired backups before deleting any of their payloads. After
+	// interruption, an expired backup is either still complete or invisible.
+	for _, id := range ids[cut:] {
+		key := bucket.key("backups", id, "manifest.json")
+		if err := bucket.delete(ctx, key); err != nil {
+			return removed, err
+		}
+		removed = append(removed, id)
+	}
+	prefix := bucket.key("backups") + "/"
 	for key := range all {
-		id, _, ok := strings.Cut(strings.TrimPrefix(key, prefix), "/")
-		if !ok || !backupIDPattern.MatchString(id) {
+		id, name, ok := strings.Cut(strings.TrimPrefix(key, prefix), "/")
+		if !ok || name != "database.age" || !backupIDPattern.MatchString(id) {
 			continue
 		}
-		if _, kept := keep[id]; kept {
+		if _, retained := keep[id]; retained {
 			continue
 		}
-		complete := false
-		for _, candidate := range ids {
-			if candidate == id {
-				complete = true
-			}
-		}
+		_, complete := all[bucket.key("backups", id, "manifest.json")]
 		if !complete {
 			created, err := time.Parse("20060102T150405Z", strings.SplitN(id, "-", 2)[0])
 			if err != nil || time.Since(created) < 24*time.Hour {
@@ -656,27 +717,18 @@ func applyRetention(ctx context.Context, bucket Bucket, retain int) ([]string, e
 		if err := bucket.delete(ctx, key); err != nil {
 			return removed, err
 		}
-		if !removedSet[id] {
-			removedSet[id] = true
+		if !complete {
 			removed = append(removed, id)
 		}
 	}
-	listed := make(map[string]struct{})
-	for id := range keep {
-		manifest, err := readManifest(ctx, bucket, id)
-		if err != nil {
-			return removed, fmt.Errorf("retained backup %s is unreadable; no objects were collected: %w", id, err)
-		}
-		for _, object := range manifest.Objects {
-			listed[bucket.key("objects", object.WorkspaceID, object.SHA256+".age")] = struct{}{}
-		}
-	}
-	objects, err := bucket.list(ctx, "objects/")
-	if err != nil {
-		return removed, err
-	}
+	objectPrefix := bucket.key("objects") + "/"
 	for key := range objects {
 		if _, needed := listed[key]; needed {
+			continue
+		}
+		workspace, name, ok := strings.Cut(strings.TrimPrefix(key, objectPrefix), "/")
+		digest, encrypted := strings.CutSuffix(name, ".age")
+		if _, err := storage.NewObjectKey(workspace, digest); !ok || !encrypted || err != nil {
 			continue
 		}
 		if err := bucket.delete(ctx, key); err != nil {
@@ -699,6 +751,9 @@ func readManifest(ctx context.Context, bucket Bucket, id string) (Manifest, erro
 	decoder := json.NewDecoder(&document)
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&manifest); err != nil || manifest.Version != manifestVersion || manifest.ID != id || len(manifest.DatabaseSHA256) != 64 {
+		return Manifest{}, errors.New("backup manifest is malformed")
+	}
+	if err := decoder.Decode(new(json.RawMessage)); err != io.EOF {
 		return Manifest{}, errors.New("backup manifest is malformed")
 	}
 	if _, err := uuid.Parse(manifest.InstallationID); err != nil {

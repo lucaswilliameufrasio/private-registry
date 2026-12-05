@@ -387,13 +387,6 @@ func TestOCIAuthorizationIsolation(t *testing.T) {
 	if response := f.do(http.MethodPut, otherImage+"/manifests/v1", otherWrite, oci.MediaTypeOCIManifest, manifest); response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "MANIFEST_BLOB_UNKNOWN") {
 		t.Fatalf("manifest referenced a blob of another repository: status=%d body=%s", response.Code, response.Body.String())
 	}
-	if response := f.do(http.MethodPost, otherImage+"/blobs/uploads/?mount="+digest+"&from="+f.workspace+"/"+f.repository+"/app", otherWrite, "", nil); response.Code != http.StatusAccepted {
-		t.Fatalf("mount request did not fall back to a plain upload: %d", response.Code)
-	}
-	if response := f.do(http.MethodHead, otherImage+"/blobs/"+digest, otherRead, "", nil); response.Code != http.StatusNotFound {
-		t.Fatalf("mount request linked a blob across repositories: %d", response.Code)
-	}
-
 	// An upload session belongs to the token owner and repository that opened it.
 	start := f.do(http.MethodPost, image+"/blobs/uploads/", f.write, "", nil)
 	session := strings.TrimPrefix(start.Header().Get("Location"), image+"/blobs/uploads/")

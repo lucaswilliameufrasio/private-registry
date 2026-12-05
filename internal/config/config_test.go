@@ -39,6 +39,25 @@ func TestLoadFromDefaultsToLoopbackAndPersistentSQLite(t *testing.T) {
 	}
 }
 
+func TestHexRequiresExplicitBoolean(t *testing.T) {
+	for _, value := range []string{"true", "false", "", "1", "TRUE"} {
+		cfg, err := LoadFrom(lookupMap(map[string]string{"REGISTRY_HEX_ENABLED": value}))
+		if value != "true" && value != "false" {
+			if err == nil {
+				t.Fatalf("invalid Hex setting %q accepted", value)
+			}
+			continue
+		}
+		if err != nil || cfg.HexEnabled != (value == "true") {
+			t.Fatalf("Hex setting %q: enabled=%v err=%v", value, cfg.HexEnabled, err)
+		}
+	}
+	cfg, err := LoadFrom(lookupMap(nil))
+	if err != nil || cfg.HexEnabled {
+		t.Fatalf("Hex should be disabled by default: %v", err)
+	}
+}
+
 func TestExperimentalPubRequiresExplicitBoolean(t *testing.T) {
 	for _, item := range []struct {
 		value   string

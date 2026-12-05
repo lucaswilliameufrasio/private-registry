@@ -35,7 +35,7 @@ func exercisePubPublicationMigration(t *testing.T, ctx context.Context, db *sql.
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := migrationFS(t, "sql/sqlite/000001_installation.sql", string(first)).(fstest.MapFS)
+	old := preHexMigrationFS(t, "sql/sqlite/000001_installation.sql", string(first)).(fstest.MapFS)
 	delete(old, "sql/sqlite/000039_pub_publications.sql")
 	delete(old, "sql/postgres/000039_pub_publications.sql")
 	delete(old, "sql/sqlite/000040_pub_native_uploads.sql")
@@ -59,7 +59,7 @@ func exercisePubPublicationMigration(t *testing.T, ctx context.Context, db *sql.
 	}
 	if !fail {
 		report, err := Migrate(ctx, db, cfg)
-		if err != nil || report.CurrentVersion != 47 || len(report.AppliedVersions) != 9 || report.AppliedVersions[0] != 39 || report.AppliedVersions[1] != 40 || report.AppliedVersions[2] != 41 || report.AppliedVersions[3] != 42 || report.AppliedVersions[4] != 43 || report.AppliedVersions[5] != 44 || report.AppliedVersions[6] != 45 || report.AppliedVersions[7] != 46 || report.AppliedVersions[8] != 47 {
+		if err != nil || !appliedMigrationRange(report, 39) {
 			t.Fatalf("v39 upgrade failed: %+v err=%v", report, err)
 		}
 		if err := VerifyCurrent(ctx, db, cfg.DatabaseDriver, report.InstallationID); err != nil {

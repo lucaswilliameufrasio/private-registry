@@ -72,6 +72,7 @@ func TestMigratePostgresRealDatabaseAndAdvisoryLock(t *testing.T) {
 	var first Report
 	var installationID string
 	appliedCount := 0
+	target := latestBundledTestMigration(t, config.Postgres)
 	var migrationErrors []error
 	for range 2 {
 		result := <-results
@@ -79,7 +80,7 @@ func TestMigratePostgresRealDatabaseAndAdvisoryLock(t *testing.T) {
 			migrationErrors = append(migrationErrors, result.err)
 			continue
 		}
-		if result.report.CurrentVersion != 47 || result.report.TargetVersion != 47 || result.report.InstallationID == "" {
+		if result.report.CurrentVersion != int64(target) || result.report.TargetVersion != int64(target) || result.report.InstallationID == "" {
 			migrationErrors = append(migrationErrors, errors.New("unexpected concurrent PostgreSQL migration report"))
 			continue
 		}
@@ -88,7 +89,7 @@ func TestMigratePostgresRealDatabaseAndAdvisoryLock(t *testing.T) {
 		} else if result.report.InstallationID != installationID {
 			migrationErrors = append(migrationErrors, errors.New("concurrent migrations created different installation identities"))
 		}
-		if len(result.report.AppliedVersions) == 47 {
+		if appliedMigrationRange(result.report, 1) {
 			first = result.report
 			appliedCount++
 		} else if len(result.report.AppliedVersions) != 0 {
@@ -98,7 +99,7 @@ func TestMigratePostgresRealDatabaseAndAdvisoryLock(t *testing.T) {
 	if err := errors.Join(migrationErrors...); err != nil {
 		t.Fatal(err)
 	}
-	if appliedCount != 1 || first.CurrentVersion != 47 || first.TargetVersion != 47 || first.InstallationID == "" {
+	if appliedCount != 1 || first.CurrentVersion != int64(target) || first.TargetVersion != int64(target) || first.InstallationID == "" {
 		t.Fatalf("PostgreSQL advisory lock did not serialize migration callers: first=%+v applied=%d", first, appliedCount)
 	}
 	if err := VerifyCurrent(ctx, firstDB, config.Postgres, first.InstallationID); err != nil {
@@ -113,7 +114,7 @@ func TestMigratePostgresRealDatabaseAndAdvisoryLock(t *testing.T) {
 		"SELECT count(*) FROM registry_migration_attempts WHERE status = 'succeeded'").Scan(&attempts); err != nil {
 		t.Fatal(err)
 	}
-	if attempts != 47 {
+	if attempts != target {
 		t.Fatalf("unexpected successful PostgreSQL migration attempts: %d", attempts)
 	}
 	var checksumCount int
@@ -121,7 +122,7 @@ func TestMigratePostgresRealDatabaseAndAdvisoryLock(t *testing.T) {
 		"SELECT count(*) FROM registry_migration_checksums").Scan(&checksumCount); err != nil {
 		t.Fatal(err)
 	}
-	if checksumCount != 47 {
+	if checksumCount != target {
 		t.Fatalf("unexpected PostgreSQL migration checksum count: %d", checksumCount)
 	}
 }
@@ -149,7 +150,7 @@ func TestPostgresUpgradePreservesExistingGenericRepository(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := migrationFS(t, path, string(first)).(fstest.MapFS)
+	old := preHexMigrationFS(t, path, string(first)).(fstest.MapFS)
 	delete(old, "sql/sqlite/000017_go_modules.sql")
 	delete(old, "sql/postgres/000017_go_modules.sql")
 	delete(old, "sql/sqlite/000018_cargo_repository_format.sql")
@@ -235,7 +236,7 @@ func TestPostgresUpgradePreservesExistingGenericRepository(t *testing.T) {
 		t.Fatal(err)
 	}
 	report, err = Migrate(ctx, db, cfg)
-	if err != nil || report.CurrentVersion != 47 || len(report.AppliedVersions) != 31 || report.AppliedVersions[0] != 17 || report.AppliedVersions[1] != 18 || report.AppliedVersions[2] != 19 || report.AppliedVersions[3] != 20 || report.AppliedVersions[4] != 21 || report.AppliedVersions[5] != 22 || report.AppliedVersions[6] != 23 || report.AppliedVersions[7] != 24 || report.AppliedVersions[8] != 25 || report.AppliedVersions[9] != 26 || report.AppliedVersions[10] != 27 || report.AppliedVersions[11] != 28 || report.AppliedVersions[12] != 29 || report.AppliedVersions[13] != 30 || report.AppliedVersions[14] != 31 || report.AppliedVersions[15] != 32 || report.AppliedVersions[16] != 33 || report.AppliedVersions[17] != 34 || report.AppliedVersions[18] != 35 || report.AppliedVersions[19] != 36 || report.AppliedVersions[20] != 37 || report.AppliedVersions[21] != 38 || report.AppliedVersions[22] != 39 || report.AppliedVersions[23] != 40 || report.AppliedVersions[24] != 41 || report.AppliedVersions[25] != 42 || report.AppliedVersions[26] != 43 || report.AppliedVersions[27] != 44 || report.AppliedVersions[28] != 45 || report.AppliedVersions[29] != 46 || report.AppliedVersions[30] != 47 {
+	if err != nil || !appliedMigrationRange(report, 17) {
 		t.Fatalf("upgrade to v30: report=%+v err=%v", report, err)
 	}
 	var format, retained, status, publishedAt string
@@ -270,7 +271,7 @@ func TestPostgresV18PreservesGoRepositoryAndGrants(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := migrationFS(t, "sql/sqlite/000001_installation.sql", string(first)).(fstest.MapFS)
+	old := preHexMigrationFS(t, "sql/sqlite/000001_installation.sql", string(first)).(fstest.MapFS)
 	delete(old, "sql/sqlite/000018_cargo_repository_format.sql")
 	delete(old, "sql/postgres/000018_cargo_repository_format.sql")
 	delete(old, "sql/sqlite/000019_cargo_catalog.sql")
@@ -351,7 +352,7 @@ func TestPostgresV18PreservesGoRepositoryAndGrants(t *testing.T) {
 		}
 	}
 	report, err := Migrate(ctx, db, cfg)
-	if err != nil || report.CurrentVersion != 47 || len(report.AppliedVersions) != 30 || report.AppliedVersions[0] != 18 || report.AppliedVersions[1] != 19 || report.AppliedVersions[2] != 20 || report.AppliedVersions[3] != 21 || report.AppliedVersions[4] != 22 || report.AppliedVersions[5] != 23 || report.AppliedVersions[6] != 24 || report.AppliedVersions[7] != 25 || report.AppliedVersions[8] != 26 || report.AppliedVersions[9] != 27 || report.AppliedVersions[10] != 28 || report.AppliedVersions[11] != 29 || report.AppliedVersions[12] != 30 || report.AppliedVersions[13] != 31 || report.AppliedVersions[14] != 32 || report.AppliedVersions[15] != 33 || report.AppliedVersions[16] != 34 || report.AppliedVersions[17] != 35 || report.AppliedVersions[18] != 36 || report.AppliedVersions[19] != 37 || report.AppliedVersions[20] != 38 || report.AppliedVersions[21] != 39 || report.AppliedVersions[22] != 40 || report.AppliedVersions[23] != 41 || report.AppliedVersions[24] != 42 || report.AppliedVersions[25] != 43 || report.AppliedVersions[26] != 44 || report.AppliedVersions[27] != 45 || report.AppliedVersions[28] != 46 || report.AppliedVersions[29] != 47 {
+	if err != nil || !appliedMigrationRange(report, 18) {
 		t.Fatalf("upgrade to v30: %+v err=%v", report, err)
 	}
 	if err := VerifyCurrent(ctx, db, config.Postgres, report.InstallationID); err != nil {
