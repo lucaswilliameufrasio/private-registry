@@ -16,7 +16,7 @@ printf 'Test object: %s\n' "$key"
 for contender in a b; do
     printf '%s' "$contender" > "$dir/$contender"
     "${api[@]}" put-object "${target[@]}" --body "$dir/$contender" --if-none-match '*' \
-        --query ETag --output text > "$dir/$contender.out" 2>"$dir/$contender.err" &
+        --query '[ETag, VersionId]' --output text > "$dir/$contender.out" 2>"$dir/$contender.err" &
     if [[ $contender == a ]]; then pid_a=$!; else pid_b=$!; fi
 done
 a=0
@@ -34,7 +34,7 @@ else
     exit 1
 fi
 grep -Eq 'PreconditionFailed|ConditionalRequestConflict|\((409|412)\)' "$dir/$loser.err"
-etag=$(cat "$dir/$winner.out")
+read -r etag object_version < "$dir/$winner.out"
 [[ -n $etag && $etag != None && $etag != '*' ]]
 if "${api[@]}" delete-object "${target[@]}" --if-match '"nonmatching-etag"' > /dev/null 2>"$dir/delete.err"; then
     echo "Provider accepted a deletion with the wrong ETag." >&2
@@ -43,10 +43,21 @@ fi
 grep -Eq 'PreconditionFailed|\(412\)' "$dir/delete.err"
 "${api[@]}" get-object "${target[@]}" "$dir/actual" > /dev/null
 cmp "$dir/$winner" "$dir/actual"
-"${api[@]}" delete-object "${target[@]}" --if-match "$etag" > /dev/null
+deleted=$("${api[@]}" delete-object "${target[@]}" --if-match "$etag" \
+    --query '[DeleteMarker, VersionId]' --output text)
+read -r delete_marker marker_version <<< "$deleted"
 if "${api[@]}" head-object "${target[@]}" > /dev/null 2>"$dir/delete.err"; then
     echo "The object is still visible after deletion." >&2
     exit 1
 fi
 grep -Eq 'NotFound|NoSuchKey|\(404\)' "$dir/delete.err"
+# A conditional DELETE on a versioned bucket hides the live object. Remove
+# exactly the test versions returned by S3, deleting the data before its marker.
+if [[ -n $object_version && $object_version != None && $object_version != "$marker_version" ]]; then
+    "${api[@]}" delete-object "${target[@]}" --version-id "$object_version" > /dev/null
+fi
+if [[ $delete_marker == True ]]; then
+    [[ -n $marker_version && $marker_version != None ]]
+    "${api[@]}" delete-object "${target[@]}" --version-id "$marker_version" > /dev/null
+fi
 echo "Conditional creation, authenticated readback and ETag-conditional deletion passed."

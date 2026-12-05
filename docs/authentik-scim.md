@@ -22,7 +22,7 @@ A integração é opt-in e usa a migration **49**, depois da 48 (Hex). A 49 é f
    | `REGISTRY_AUTHENTIK_SYNC_GRACE` | Prazo após a falha: padrão `1h`, faixa `1m`–`24h` |
 
    Os bearers devem ter de 32 a 256 caracteres. A troca é feita por arquivo e restart coordenado; o processo não recarrega os arquivos em uso. As rotas de máquina exigem o host canônico e TLS direto ou proxy TLS já confiável. Com o sandbox de egress, autorize também as conexões OIDC e DNS necessárias nele.
-4. Agende o reconciliador externo com intervalo menor que a idade máxima configurada, por exemplo a cada 2 minutos para o padrão de 10. Passe um `--group` por UUID do escopo. A credencial da API Authentik precisa apenas consultar os grupos e usuários desse escopo; não reutilize o bearer SCIM. Use relógios sincronizados.
+4. Agende o reconciliador externo num host Linux com Python 3, com intervalo menor que a idade máxima configurada, por exemplo a cada 2 minutos para o padrão de 10. Passe um `--group` por UUID do escopo. A credencial da API Authentik precisa apenas consultar os grupos e usuários desse escopo; não reutilize o bearer SCIM. Use relógios sincronizados.
 
    ```sh
    python3 scripts/authentik-reconcile.py \
@@ -33,7 +33,7 @@ A integração é opt-in e usa a migration **49**, depois da 48 (Hex). A 49 é f
      --group 11111111-1111-4111-8111-111111111111
    ```
 
-   Use `--authentik-ca-file` e `--registry-ca-file` para CAs privadas. Sucesso retorna código `0`. O reconciliador lê duas vezes grupos e usuários pela API Authentik, verifica concordância e envia um snapshot completo com a revisão lida **antes** da coleta. Uma entrega concorrente invalida essa revisão; a próxima execução coleta tudo de novo. Resposta incompleta, grupo configurado ausente ou API indisponível não viram uma lista vazia de remoções. Revise o escopo quando um grupo for removido intencionalmente. Nenhuma conta gerenciada começa a autenticar antes do primeiro snapshot válido.
+   Use `--authentik-ca-file` e `--registry-ca-file` para CAs privadas. Sucesso retorna código `0`. O reconciliador lê duas vezes grupos e usuários pela API Authentik, verifica concordância e envia um snapshot completo com a revisão lida **antes** da coleta. A coleta roda em processo supervisionado até o prazo de 75 segundos da execução; o prazo para concluir junto ao registry é de 90 segundos, incluindo eventual registro de falha. Uma entrega concorrente invalida a revisão; a próxima execução coleta tudo de novo. Resposta incompleta, grupo configurado ausente ou API indisponível não viram uma lista vazia de remoções. Revise o escopo quando um grupo for removido intencionalmente. Nenhuma conta gerenciada começa a autenticar antes do primeiro snapshot válido.
 
 ## Acesso, saúde e recuperação
 

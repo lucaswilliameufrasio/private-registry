@@ -365,11 +365,11 @@ func (s *Service) SetMembershipRole(
 			return ErrForbidden
 		}
 		if membershipExists && currentStatus == "active" && currentRole == RoleOwner && targetRole != RoleOwner {
-			ownerCount, err := countActiveOwners(ctx, tx, s.driver, workspaceID)
+			otherOwner, err := hasOtherAuthorizedOwner(ctx, tx, s.driver, workspaceID, targetID)
 			if err != nil {
-				return errors.New("active workspace owners could not be counted")
+				return errors.New("other authorized workspace owner could not be checked")
 			}
-			if ownerCount <= 1 {
+			if !otherOwner {
 				return ErrLastOwner
 			}
 		}
@@ -451,11 +451,11 @@ func (s *Service) RemoveMembership(
 			return ErrForbidden
 		}
 		if targetRole == RoleOwner {
-			ownerCount, err := countActiveOwners(ctx, tx, s.driver, workspaceID)
+			otherOwner, err := hasOtherAuthorizedOwner(ctx, tx, s.driver, workspaceID, targetID)
 			if err != nil {
-				return errors.New("active workspace owners could not be counted")
+				return errors.New("other authorized workspace owner could not be checked")
 			}
-			if ownerCount <= 1 {
+			if !otherOwner {
 				return ErrLastOwner
 			}
 		}
@@ -826,22 +826,23 @@ func readMembership(
 	return role, status, true, nil
 }
 
-func countActiveOwners(
+func hasOtherAuthorizedOwner(
 	ctx context.Context,
 	tx *sql.Tx,
 	driver config.DatabaseDriver,
 	workspaceID string,
-) (int, error) {
-	query := `SELECT count(*)
+	targetID string,
+) (bool, error) {
+	query := `SELECT EXISTS (SELECT 1
 		FROM registry_workspace_memberships AS memberships
-		JOIN registry_users AS users ON users.user_id = memberships.user_id
-	WHERE memberships.workspace_id = ` + bind(driver, 1) + `
-		AND memberships.role = 'owner'
-		AND memberships.status = 'active'
-		AND users.status = 'active'`
-	var count int
-	err := tx.QueryRowContext(ctx, query, workspaceID).Scan(&count)
-	return count, err
+		JOIN registry_authorized_users AS users ON users.user_id = memberships.user_id
+		WHERE memberships.workspace_id = ` + bind(driver, 1) + `
+			AND memberships.user_id <> ` + bind(driver, 2) + `
+			AND memberships.role = 'owner'
+			AND memberships.status = 'active')`
+	var exists bool
+	err := tx.QueryRowContext(ctx, query, workspaceID, targetID).Scan(&exists)
+	return exists, err
 }
 
 func validPolicy(policy CreationPolicy) bool {

@@ -24,6 +24,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -337,6 +338,10 @@ func TestHexHTTPReviewQuotaRotationAndRecovery(t *testing.T) {
 	if got := f.request(t, "GET", decision+"/archive", nil, f.owner, "", 200); !bytes.Equal(got, archive) {
 		t.Fatal("review archive does not match submission")
 	}
+	restoreDirectoryDeadline := expirePublisherDirectoryDeadline(t, f.authHTTPFixture, f.publisher.Session.UserID)
+	f.request(t, "POST", decision+"/approve", nil, f.owner, "", 409)
+	f.request(t, "GET", key.URL+"/packages/test_leaf", nil, sessions.Credentials{}, f.read, 404)
+	restoreDirectoryDeadline()
 	f.request(t, "POST", decision+"/approve", nil, f.owner, "", 204)
 	f.request(t, "POST", decision+"/approve", nil, f.owner, "", 204)
 	f.request(t, "POST", decision+"/reject", nil, f.owner, "", 409)
@@ -492,9 +497,9 @@ func TestHexRejectedReceiptRetainsBytesAndReleasesVersion(t *testing.T) {
 	// limit, without issuing 128 review requests.
 	if _, err := f.db.Exec(`WITH RECURSIVE attempts(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM attempts WHERE n < 127)
 		INSERT INTO registry_hex_releases (release_id, workspace_id, repository_id, name, version, inner_sha256,
-			tarball_sha256, tarball_size, dependencies, publisher_id, publisher_grant_id, status, reviewer_id)
+			tarball_sha256, tarball_size, dependencies, publisher_id, publisher_grant_id, status, reviewer_id, review_sequence)
 		SELECT 'old-' || n, workspace_id, repository_id, name, '0.0.' || n, inner_sha256,
-			tarball_sha256, tarball_size, dependencies, publisher_id, publisher_grant_id, status, reviewer_id
+			tarball_sha256, tarball_size, dependencies, publisher_id, publisher_grant_id, status, reviewer_id, review_sequence + n
 		FROM registry_hex_releases CROSS JOIN attempts WHERE release_id = ?`, receipt.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -506,15 +511,29 @@ func TestHexRejectedReceiptRetainsBytesAndReleasesVersion(t *testing.T) {
 		t.Fatalf("corrected upload returned %+v", next)
 	}
 	assertHexObjectInventory(t, f, config.SQLite, 2)
+
+	// Simulate a full rejected archive with quotas unset. Only the logical
+	// byte totals are needed to exercise the limit; no large fixture files.
+	if _, err := f.db.Exec(`UPDATE registry_workspaces SET logical_quota_bytes = NULL WHERE workspace_id = ?`, f.workspace); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.Exec(`UPDATE registry_hex_releases SET tarball_size = 8388608 WHERE status = 'rejected'`); err != nil {
+		t.Fatal(err)
+	}
+	f.request(t, "POST", api+"/releases", hexTestArchive(t, "fallback_quota", "bounded"), f.publisher, "", 409)
 }
 
 type hexBlockedStore struct {
 	storage.Driver
 	started chan struct{}
 	resume  chan struct{}
+	entered atomic.Bool
 }
 
-func (s hexBlockedStore) Put(ctx context.Context, workspace string, data io.Reader, size int64) (storage.ObjectInfo, error) {
+func (s *hexBlockedStore) Put(ctx context.Context, workspace string, data io.Reader, size int64) (storage.ObjectInfo, error) {
+	if !s.entered.CompareAndSwap(false, true) {
+		return storage.ObjectInfo{}, errors.New("unexpected second write through the stalled Hex store")
+	}
 	close(s.started)
 	select {
 	case <-s.resume:
@@ -528,9 +547,50 @@ func TestHexReservationWhileStorageWaits(t *testing.T) {
 	checkHexReservationWhileStorageWaits(t, newHexHTTPFixture(t, nil), config.SQLite)
 }
 
+func TestHexReviewCursorIncludesEarlierReservationFinalizedLater(t *testing.T) {
+	f := newHexHTTPFixture(t, nil)
+	store := &hexBlockedStore{Driver: f.store, started: make(chan struct{}), resume: make(chan struct{})}
+	blocked, err := hexregistry.New(f.repositoryService, config.SQLite, store, f.master)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fast, err := hexregistry.New(f.repositoryService, config.SQLite, f.store, f.master)
+	if err != nil {
+		t.Fatal(err)
+	}
+	publisher, owner := f.publisher.Session.UserID, f.owner.Session.UserID
+	data := hexTestArchive(t, "slow_first", "first")
+	ctx, cancel := context.WithCancel(f.ctx)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, err := blocked.Submit(ctx, publisher, f.workspace, f.repo, data)
+		result <- err
+	}()
+	select {
+	case <-store.started:
+	case err := <-result:
+		t.Fatalf("first reservation never reached storage: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	cursor, err := fast.Submit(ctx, publisher, f.workspace, f.repo, hexTestArchive(t, "fast_second", "second"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	close(store.resume)
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+	next, err := fast.Reviews(ctx, owner, f.workspace, f.repo, cursor.ID)
+	if err != nil || len(next) != 1 || next[0].Name != "slow_first" {
+		t.Fatalf("review after %s = %+v, %v", cursor.ID, next, err)
+	}
+}
+
 func checkHexReservationWhileStorageWaits(t *testing.T, f *hexHTTPFixture, driver config.DatabaseDriver) {
 	t.Helper()
-	store := hexBlockedStore{Driver: f.store, started: make(chan struct{}), resume: make(chan struct{})}
+	store := &hexBlockedStore{Driver: f.store, started: make(chan struct{}), resume: make(chan struct{})}
 	svc, err := hexregistry.New(f.repositoryService, driver, store, f.master)
 	if err != nil {
 		t.Fatal(err)

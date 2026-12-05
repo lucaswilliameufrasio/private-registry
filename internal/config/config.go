@@ -921,6 +921,10 @@ func validateListenAddress(address string) error {
 	if err != nil || host == "" {
 		return errors.New("listen address must include an explicit host and port")
 	}
+	// Allow local callers to discover a kernel-assigned port in the startup log.
+	if portValue == "0" && net.ParseIP(host).IsLoopback() {
+		return nil
+	}
 	port, err := strconv.Atoi(portValue)
 	if err != nil || port < 1 || port > 65535 {
 		return errors.New("listen port must be between 1 and 65535")

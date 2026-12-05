@@ -171,7 +171,11 @@ func (s *Service) Submit(ctx context.Context, actor, workspace, repository strin
 		return Receipt{}, errors.New("Hex object could not be stored")
 	}
 	err = s.withPublisher(ctx, actor, workspace, repository, func(tx *sql.Tx) error {
-		query := `UPDATE registry_hex_releases SET status = 'pending', reservation_expires_at = NULL
+		// A receipt enters the queue only after storage finishes. Reserve its
+		// position under the same installation lock as the state change.
+		query := `UPDATE registry_hex_releases SET status = 'pending', reservation_expires_at = NULL,
+			review_sequence = (SELECT COALESCE(MAX(other.review_sequence), 0) + 1
+				FROM registry_hex_releases other WHERE other.repository_id = registry_hex_releases.repository_id)
 			WHERE release_id = ` + s.bind(1) + ` AND status = 'storing' AND scim_invalidated = 0
 			AND EXISTS (SELECT 1 FROM registry_hex_quota_objects q WHERE q.release_id = registry_hex_releases.release_id)
 			AND EXISTS (SELECT 1 FROM registry_repository_grants g
@@ -220,10 +224,22 @@ func (s *Service) Reviews(ctx context.Context, actor, workspace, repository, aft
 		return nil, ErrNotFound
 	}
 	err := s.withManager(ctx, actor, workspace, repository, func(tx *sql.Tx, _ string) error {
+		var sequence int64
+		if after != "" {
+			query := `SELECT review_sequence FROM registry_hex_releases WHERE workspace_id = ` + s.bind(1) +
+				` AND repository_id = ` + s.bind(2) + ` AND release_id = ` + s.bind(3) + ` AND review_sequence IS NOT NULL`
+			err := tx.QueryRowContext(ctx, query, workspace, repository, after).Scan(&sequence)
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			if err != nil {
+				return err
+			}
+		}
 		query := `SELECT release_id, name, version, status, tarball_sha256, tarball_size, publisher_id FROM registry_hex_releases
-			WHERE workspace_id = ` + s.bind(1) + ` AND repository_id = ` + s.bind(2) + ` AND release_id > ` + s.bind(3) +
-			` AND status = 'pending' ORDER BY release_id LIMIT 100`
-		rows, err := tx.QueryContext(ctx, query, workspace, repository, after)
+			WHERE workspace_id = ` + s.bind(1) + ` AND repository_id = ` + s.bind(2) + ` AND review_sequence > ` + s.bind(3) +
+			` AND status = 'pending' ORDER BY review_sequence LIMIT 100`
+		rows, err := tx.QueryContext(ctx, query, workspace, repository, sequence)
 		if err != nil {
 			return err
 		}
@@ -275,11 +291,11 @@ func (s *Service) Decide(ctx context.Context, actor, workspace, repository, id s
 				return ErrConflict
 			}
 			query = `SELECT EXISTS (SELECT 1 FROM registry_repository_grants g
-				JOIN registry_users u ON u.user_id = g.user_id
+				JOIN registry_authorized_users u ON u.user_id = g.user_id
 				JOIN registry_workspace_memberships m ON m.workspace_id = g.workspace_id AND m.user_id = g.user_id
 				WHERE g.grant_id = ` + s.bind(1) + ` AND g.workspace_id = ` + s.bind(2) + ` AND g.repository_id = ` + s.bind(3) +
 				` AND g.user_id = ` + s.bind(4) + ` AND g.role = 'publisher' AND g.revoked_at IS NULL
-				AND u.status = 'active' AND m.status = 'active')`
+				AND m.status = 'active')`
 			var granted bool
 			if err := tx.QueryRowContext(ctx, query, grant, workspace, repository, publisher).Scan(&granted); err != nil {
 				return err

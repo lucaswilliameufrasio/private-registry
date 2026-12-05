@@ -140,6 +140,24 @@ func TestPostgresCollectionReservationSurvivesInstanceSessionLoss(t *testing.T) 
 	}
 	defer db.Close()
 
+	if err := os.Mkdir(cfg.DataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	objectDir := filepath.Join(cfg.DataDir, "object-store")
+	if err := os.WriteFile(objectDir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runObjectMaintenance(ctx, db, cfg, logger, "collect-objects", true); err == nil {
+		t.Fatal("collection accepted a store that could not open")
+	}
+	if err := os.Remove(objectDir); err != nil {
+		t.Fatal(err)
+	}
+	var runs int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM registry_object_operation_runs WHERE operation = 'collect-objects'`).Scan(&runs); err != nil || runs != 0 {
+		t.Fatalf("opening the store created a reservation: runs=%d err=%v", runs, err)
+	}
+
 	store := pausedObjectDeletion{
 		object: storage.ListedObject{
 			Key:      storage.ObjectKey{WorkspaceID: uuid.NewString(), SHA256: strings.Repeat("a", 64)},
@@ -160,7 +178,10 @@ func TestPostgresCollectionReservationSurvivesInstanceSessionLoss(t *testing.T) 
 	}()
 	go func() {
 		defer close(done)
-		result <- withObjectMaintenance(collectCtx, db, cfg, logger, true, func(work context.Context) error {
+		result <- withObjectMaintenance(collectCtx, db, cfg, logger, func(work context.Context, reservePostgres func() error) error {
+			if err := reservePostgres(); err != nil {
+				return err
+			}
 			_, err := objectmaint.Collect(work, db, cfg.DatabaseDriver, store, time.Now(), objectCollectionGrace, true)
 			return err
 		})

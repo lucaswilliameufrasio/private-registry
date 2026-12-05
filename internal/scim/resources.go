@@ -3,12 +3,14 @@ package scim
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	"private-registry/internal/config"
 )
 
 const (
@@ -123,39 +125,9 @@ func (t transaction) save(collection string, r Resource, existing bool, issuer s
 		// name collision correlate it with a different external identity.
 		return ErrInvalid
 	}
-	if !existing {
-		var count int
-		if err := t.row(`SELECT count(*) FROM ` + table).Scan(&count); err != nil {
-			return err
-		}
-		if count >= maxResources {
-			return ErrConflict
-		}
-	}
 	if collection == groups {
-		if err := t.exec(`INSERT INTO registry_scim_groups (group_id, external_id, display_name)
-			VALUES ($1, $2, $3) ON CONFLICT (group_id) DO UPDATE SET display_name = excluded.display_name, deleted = 0`, r.ID, r.ExternalID, r.DisplayName); err != nil {
-			return err
-		}
-		if r.Members == nil {
-			return nil
-		}
-		if err := t.exec(`DELETE FROM registry_scim_members WHERE group_id = $1`, r.ID); err != nil {
-			return err
-		}
-		for _, member := range *r.Members {
-			var found bool
-			if err := t.row(`SELECT EXISTS (SELECT 1 FROM registry_scim_users WHERE user_id = $1 AND deleted = 0)`, member.Value).Scan(&found); err != nil {
-				return err
-			}
-			if !found {
-				return ErrInvalid
-			}
-			if err := t.exec(`INSERT INTO registry_scim_members (group_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`, r.ID, member.Value); err != nil {
-				return err
-			}
-		}
-		return nil
+		return t.exec(`INSERT INTO registry_scim_groups (group_id, external_id, display_name)
+			VALUES ($1, $2, $3) ON CONFLICT (group_id) DO UPDATE SET display_name = excluded.display_name, deleted = 0`, r.ID, r.ExternalID, r.DisplayName)
 	}
 	stamp := t.now.Format(time.RFC3339Nano)
 	if !existing {
@@ -181,6 +153,48 @@ func (t transaction) save(collection string, r Resource, existing bool, issuer s
 		return err
 	}
 	return t.exec(`UPDATE registry_users SET display_name = $1, updated_at = $2 WHERE user_id = $3`, r.DisplayName, stamp, r.ID)
+}
+
+type membership struct {
+	GroupID string `json:"group_id"`
+	UserID  string `json:"user_id"`
+}
+
+// syncMembers applies the difference for one group or for the whole directory.
+// Snapshot members have already been validated against the incoming users.
+func (t transaction) syncMembers(groupID string, desired []membership) error {
+	data, err := json.Marshal(desired)
+	if err != nil {
+		return err
+	}
+	const columns = `SELECT group_id, user_id FROM `
+	incoming := `WITH incoming(group_id, user_id) AS (
+		SELECT json_extract(value, '$.group_id'), json_extract(value, '$.user_id') FROM json_each($1)) `
+	if t.driver == config.Postgres {
+		incoming = `WITH incoming AS (
+			SELECT * FROM jsonb_to_recordset($1::jsonb) AS entry(group_id TEXT, user_id TEXT)) `
+	}
+	args := []any{string(data)}
+	current := columns + `registry_scim_members`
+	if groupID != "" {
+		var invalid bool
+		if err := t.row(incoming+`SELECT EXISTS (
+			SELECT 1 FROM incoming i LEFT JOIN registry_scim_users s ON s.user_id = i.user_id AND s.deleted = 0
+			WHERE s.user_id IS NULL)`, args...).Scan(&invalid); err != nil {
+			return err
+		}
+		if invalid {
+			return ErrInvalid
+		}
+		current += ` WHERE group_id = $2`
+		args = append(args, groupID)
+	}
+	if err := t.exec(incoming+`DELETE FROM registry_scim_members WHERE (group_id, user_id) IN (`+
+		current+` EXCEPT `+columns+`incoming)`, args...); err != nil {
+		return err
+	}
+	return t.exec(incoming+`INSERT INTO registry_scim_members (group_id, user_id) `+
+		columns+`incoming EXCEPT `+current, args...)
 }
 
 func (t transaction) remove(collection, id string) error {
@@ -272,6 +286,16 @@ func (d *Directory) mutate(ctx context.Context, collection, method, id string, i
 			if !errors.Is(err, ErrNotFound) {
 				return err
 			}
+			// A new or restored resource consumes a live slot. Keep
+			// tombstones so the same external identity always gets its ID.
+			table, _ := source(collection)
+			var count int
+			if err := t.row(`SELECT count(*) FROM ` + table + ` WHERE deleted = 0`).Scan(&count); err != nil {
+				return err
+			}
+			if count >= maxResources {
+				return ErrConflict
+			}
 			previous, err = t.find(collection, "external_id", input.ExternalID, true)
 			if errors.Is(err, ErrNotFound) {
 				existing = false
@@ -326,6 +350,15 @@ func (d *Directory) mutate(ctx context.Context, collection, method, id string, i
 			if err := t.save(collection, input, existing, h.Issuer); err != nil {
 				return err
 			}
+			if collection == groups && input.Members != nil {
+				desired := make([]membership, 0, len(*input.Members))
+				for _, member := range *input.Members {
+					desired = append(desired, membership{GroupID: input.ID, UserID: member.Value})
+				}
+				if err := t.syncMembers(input.ID, desired); err != nil {
+					return err
+				}
+			}
 			result, err = t.find(collection, idColumn, input.ID, false)
 			if err != nil {
 				return err
@@ -370,9 +403,8 @@ func (d *Directory) Reconcile(ctx context.Context, snapshot Snapshot, interval t
 			return err
 		}
 		for _, statement := range []string{
-			`UPDATE registry_scim_users SET deleted = 1`,
-			`UPDATE registry_scim_groups SET deleted = 1`,
-			`DELETE FROM registry_scim_members`,
+			`UPDATE registry_scim_users SET deleted = 1 WHERE deleted = 0`,
+			`UPDATE registry_scim_groups SET deleted = 1 WHERE deleted = 0`,
 		} {
 			if err := t.exec(statement); err != nil {
 				return err
@@ -390,25 +422,28 @@ func (d *Directory) Reconcile(ctx context.Context, snapshot Snapshot, interval t
 			identities[r.ExternalID] = id
 		}
 		groupIDs := make(map[string]bool, len(snapshot.Groups))
+		desired := []membership{}
 		for _, r := range snapshot.Groups {
 			if r.Members == nil || !r.valid(groups) || groupIDs[r.ExternalID] {
 				return ErrInvalid
 			}
 			groupIDs[r.ExternalID] = true
-			members := make([]Member, 0, len(*r.Members))
+			groupID, err := t.snapshotSave(groups, r, h.Issuer)
+			if err != nil {
+				return err
+			}
 			for _, member := range *r.Members {
 				id := identities[member.Value]
 				if id == "" {
 					return ErrInvalid
 				}
-				members = append(members, Member{Value: id})
-			}
-			r.Members = &members
-			if _, err := t.snapshotSave(groups, r, h.Issuer); err != nil {
-				return err
+				desired = append(desired, membership{GroupID: groupID, UserID: id})
 			}
 		}
-		if err := t.exec(`UPDATE registry_scim_users SET active = 0 WHERE deleted = 1`); err != nil {
+		if err := t.syncMembers("", desired); err != nil {
+			return err
+		}
+		if err := t.exec(`UPDATE registry_scim_users SET active = 0 WHERE deleted = 1 AND active <> 0`); err != nil {
 			return err
 		}
 		// Snapshot processing can cross the previous access deadline. Settle

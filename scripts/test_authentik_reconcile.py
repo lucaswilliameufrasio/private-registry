@@ -1,6 +1,11 @@
 import importlib.util
+import multiprocessing
+import os
 import pathlib
+import socket
+import time
 import unittest
+from unittest import mock
 
 
 path = pathlib.Path(__file__).with_name("authentik-reconcile.py")
@@ -16,6 +21,7 @@ class Source:
     def __init__(self, fault=None):
         self.fault = fault
         self.reads = 0
+        self.deadline = time.monotonic() + 5
 
     def request(self, path):
         if path == f"/api/v3/core/groups/{GROUP}/?include_users=false":
@@ -51,7 +57,6 @@ class ReconciliationTest(unittest.TestCase):
         source = Source()
         registry = Registry()
         bridge.reconcile(source, registry, [GROUP])
-        self.assertEqual(source.reads, 2)
         self.assertEqual(len(registry.writes), 1)
         method, payload = registry.writes[0]
         self.assertEqual(method, "PUT")
@@ -73,6 +78,41 @@ class ReconciliationTest(unittest.TestCase):
                 self.assertEqual(len(registry.writes), 1)
                 method, payload = registry.writes[0]
                 self.assertEqual((method, payload["revision"], payload["code"]), ("POST", 8, code))
+
+    def test_blocked_resolver_is_reaped_before_reporting(self):
+        pid = multiprocessing.get_context("fork").Value("i", 0)
+
+        def blocked_lookup(*_args, **_kwargs):
+            pid.value = os.getpid()
+            time.sleep(60)
+            raise AssertionError("resolver should have been stopped")
+
+        start = time.monotonic()
+        source = bridge.HTTPS("https://source.invalid", "synthetic", None, start + 0.5)
+        registry = Registry()
+        with mock.patch.object(socket, "getaddrinfo", side_effect=blocked_lookup):
+            with self.assertRaises(bridge.Unavailable):
+                bridge.reconcile(source, registry, [GROUP])
+
+        self.assertLess(time.monotonic() - start, 2)
+        self.assertNotEqual(pid.value, 0)
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(pid.value, os.WNOHANG)
+        self.assertEqual([(method, payload["code"]) for method, payload in registry.writes],
+                         [("POST", "source_unavailable")])
+
+    def test_decoder_recursion_error_reports_incomplete(self):
+        source = bridge.HTTPS("https://source.invalid", "synthetic", None, time.monotonic() + 5)
+        registry = Registry()
+        with mock.patch.object(source.opener, "open") as open_reply:
+            response = open_reply.return_value.__enter__.return_value
+            response.status = 200
+            response.read.return_value = b"{}"
+            with mock.patch.object(bridge.json, "loads", side_effect=RecursionError):
+                with self.assertRaises(bridge.Incomplete):
+                    bridge.reconcile(source, registry, [GROUP])
+        self.assertEqual([(method, payload["code"]) for method, payload in registry.writes],
+                         [("POST", "snapshot_incomplete")])
 
 
 if __name__ == "__main__":

@@ -1034,7 +1034,7 @@ func (s *Service) findOrCreateVersion(
 ) (string, error) {
 	query := `SELECT artifact_version_id, status FROM registry_generic_artifact_versions
 		WHERE repository_id = ` + bind(s.driver, 1) + ` AND collection_name = ` + bind(s.driver, 2) + `
-			AND version_label = ` + bind(s.driver, 3)
+			AND version_label = ` + bind(s.driver, 3) + ` AND (status <> 'receiving' OR scim_invalidated = 0)`
 	var versionID string
 	var status string
 	err := tx.QueryRowContext(ctx, query, repositoryID, request.Collection, request.Version).Scan(&versionID, &status)

@@ -92,8 +92,58 @@ ALTER TABLE registry_oci_reviews ADD COLUMN scim_invalidated INTEGER NOT NULL DE
     CHECK (scim_invalidated IN (0, 1));
 ALTER TABLE registry_hex_releases ADD COLUMN scim_invalidated INTEGER NOT NULL DEFAULT 0
     CHECK (scim_invalidated IN (0, 1));
-ALTER TABLE registry_generic_artifact_versions ADD COLUMN scim_invalidated INTEGER NOT NULL DEFAULT 0
-    CHECK (scim_invalidated IN (0, 1));
+-- Replace the inline unique constraint while retaining the IDs referenced by
+-- upload receipts, files and tickets. Defer FK checks until the referenced
+-- IDs have been reinserted into the replacement table.
+PRAGMA defer_foreign_keys = ON;
+CREATE TEMP TABLE registry_generic_artifact_versions_copy AS
+SELECT artifact_version_id, workspace_id, repository_id, collection_name, version_label, status, created_by, created_at, published_at
+FROM registry_generic_artifact_versions;
+DROP TABLE registry_generic_artifact_versions;
+CREATE TABLE registry_generic_artifact_versions (
+    artifact_version_id TEXT PRIMARY KEY CHECK (length(artifact_version_id) = 36),
+    workspace_id TEXT NOT NULL,
+    repository_id TEXT NOT NULL,
+    collection_name TEXT NOT NULL CHECK (length(collection_name) BETWEEN 1 AND 128),
+    version_label TEXT NOT NULL CHECK (length(version_label) BETWEEN 1 AND 128),
+    status TEXT NOT NULL CHECK (status IN ('receiving', 'published', 'quarantined', 'deletion_pending', 'deleted')),
+    created_by TEXT NOT NULL REFERENCES registry_users (user_id) ON DELETE RESTRICT,
+    created_at TEXT NOT NULL,
+    published_at TEXT,
+    scim_invalidated INTEGER NOT NULL DEFAULT 0 CHECK (scim_invalidated IN (0, 1)),
+    FOREIGN KEY (repository_id, workspace_id)
+        REFERENCES registry_repositories (repository_id, workspace_id) ON DELETE RESTRICT,
+    UNIQUE (artifact_version_id, workspace_id, repository_id),
+    CHECK (
+        (status = 'receiving' AND published_at IS NULL)
+        OR (status <> 'receiving' AND published_at IS NOT NULL)
+    )
+);
+INSERT INTO registry_generic_artifact_versions
+    (artifact_version_id, workspace_id, repository_id, collection_name, version_label, status, created_by, created_at, published_at)
+SELECT artifact_version_id, workspace_id, repository_id, collection_name, version_label, status, created_by, created_at, published_at
+FROM registry_generic_artifact_versions_copy;
+DROP TABLE registry_generic_artifact_versions_copy;
+CREATE INDEX registry_generic_artifact_versions_repository_idx
+    ON registry_generic_artifact_versions (workspace_id, repository_id, status, artifact_version_id);
+CREATE UNIQUE INDEX registry_generic_artifact_versions_label_idx
+    ON registry_generic_artifact_versions (repository_id, collection_name, version_label)
+    WHERE status <> 'receiving' OR scim_invalidated = 0;
+
+-- +goose StatementBegin
+CREATE TRIGGER registry_generic_version_format_insert BEFORE INSERT ON registry_generic_artifact_versions
+WHEN NOT EXISTS (SELECT 1 FROM registry_repositories WHERE repository_id = NEW.repository_id AND workspace_id = NEW.workspace_id AND format = 'generic')
+BEGIN
+    SELECT RAISE(ABORT, 'generic artifacts require a generic repository');
+END;
+-- +goose StatementEnd
+-- +goose StatementBegin
+CREATE TRIGGER registry_generic_version_format_update BEFORE UPDATE OF repository_id, workspace_id ON registry_generic_artifact_versions
+WHEN NOT EXISTS (SELECT 1 FROM registry_repositories WHERE repository_id = NEW.repository_id AND workspace_id = NEW.workspace_id AND format = 'generic')
+BEGIN
+    SELECT RAISE(ABORT, 'generic artifacts require a generic repository');
+END;
+-- +goose StatementEnd
 
 -- +goose Down
 -- Forward-only: provenance, invalidations and directory audit must survive upgrades.
