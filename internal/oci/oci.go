@@ -6,7 +6,6 @@
 package oci
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -24,6 +23,7 @@ import (
 
 	"github.com/google/uuid"
 	"private-registry/internal/config"
+	"private-registry/internal/oci/manifest"
 	"private-registry/internal/repositories"
 	"private-registry/internal/storage"
 )
@@ -34,8 +34,8 @@ const (
 	uploadIdleTimeout = time.Hour
 	maxImageNameBytes = 180
 
-	MediaTypeOCIManifest    = "application/vnd.oci.image.manifest.v1+json"
-	MediaTypeOCIIndex       = "application/vnd.oci.image.index.v1+json"
+	MediaTypeOCIManifest    = manifest.MediaTypeManifest
+	MediaTypeOCIIndex       = manifest.MediaTypeIndex
 	MediaTypeDockerManifest = "application/vnd.docker.distribution.manifest.v2+json"
 	MediaTypeDockerList     = "application/vnd.docker.distribution.manifest.list.v2+json"
 )
@@ -53,7 +53,6 @@ var (
 	ErrTooLarge         = errors.New("OCI content exceeds the configured size limit")
 	ErrBusy             = errors.New("OCI upload capacity is temporarily full")
 	ErrUnavailable      = errors.New("OCI registry is temporarily unavailable")
-	digestPattern       = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 	tagPattern          = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127}$`)
 	nameComponent       = regexp.MustCompile(`^[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*$`)
 	manifestMediaTypes  = map[string]bool{MediaTypeOCIManifest: false, MediaTypeDockerManifest: false, MediaTypeOCIIndex: true, MediaTypeDockerList: true}
@@ -151,7 +150,7 @@ func ValidImageName(name string) bool {
 	return true
 }
 
-func ValidDigest(digest string) bool { return digestPattern.MatchString(digest) }
+func ValidDigest(digest string) bool { return manifest.ValidDigest(digest) }
 
 func ValidTag(tag string) bool { return tagPattern.MatchString(tag) }
 
@@ -390,29 +389,34 @@ func uploadError(err error) error {
 
 func (s *Service) recordBlob(ctx context.Context, principal Principal, workspace, repository, digest string, size int64) error {
 	err := s.repos.WithOCIWriteTokenTransaction(ctx, principal.bearer, workspace, repository, func(tx *sql.Tx, user string) error {
-		var present bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM registry_oci_blobs WHERE repository_id = `+s.bind(1)+` AND digest = `+s.bind(2)+`)`, repository, digest).Scan(&present); err != nil {
-			return ErrUnavailable
-		}
-		if present {
-			// Re-uploading a blob the repository holds costs nothing, and
-			// resets its collection clock so a slow push keeps it.
-			_, err := tx.ExecContext(ctx, `UPDATE registry_oci_blobs SET created_at_ms = `+s.bind(1)+` WHERE repository_id = `+s.bind(2)+` AND digest = `+s.bind(3), time.Now().UTC().UnixMilli(), repository, digest)
-			if err != nil {
-				return ErrUnavailable
-			}
-			return nil
-		}
-		if err := s.checkQuota(ctx, tx, workspace, repository, size); err != nil {
-			return err
-		}
-		query := `INSERT INTO registry_oci_blobs (repository_id, workspace_id, digest, size_bytes, created_by, created_at_ms) VALUES (` + s.binds(6) + `)`
-		if _, err := tx.ExecContext(ctx, query, repository, workspace, digest, size, user, time.Now().UTC().UnixMilli()); err != nil {
-			return ErrUnavailable
-		}
-		return nil
+		return s.recordBlobMembership(ctx, tx, user, workspace, repository, digest, size)
 	})
 	return writeError(err)
+}
+
+func (s *Service) recordBlobMembership(ctx context.Context, tx *sql.Tx, user, workspace, repository, digest string, size int64) error {
+	now := time.Now().UTC().UnixMilli()
+	// An upload or mount of a blob already held costs nothing and refreshes
+	// the grace period before collection.
+	result, err := tx.ExecContext(ctx, `UPDATE registry_oci_blobs SET created_at_ms = `+s.bind(1)+` WHERE repository_id = `+s.bind(2)+` AND digest = `+s.bind(3), now, repository, digest)
+	if err != nil {
+		return ErrUnavailable
+	}
+	updated, err := result.RowsAffected()
+	if err != nil {
+		return ErrUnavailable
+	}
+	if updated != 0 {
+		return nil
+	}
+	if err := s.checkQuota(ctx, tx, workspace, repository, size); err != nil {
+		return err
+	}
+	query := `INSERT INTO registry_oci_blobs (repository_id, workspace_id, digest, size_bytes, created_by, created_at_ms) VALUES (` + s.binds(6) + `)`
+	if _, err := tx.ExecContext(ctx, query, repository, workspace, digest, size, user, now); err != nil {
+		return ErrUnavailable
+	}
+	return nil
 }
 
 func writeError(err error) error {
@@ -461,33 +465,36 @@ func (s *Service) OpenBlob(ctx context.Context, workspace, repository, digest st
 	return reader, size, nil
 }
 
-type descriptor struct {
-	MediaType string   `json:"mediaType"`
-	Digest    string   `json:"digest"`
-	Size      *int64   `json:"size"`
-	URLs      []string `json:"urls"`
-}
+type descriptor = manifest.Descriptor
 
 type manifestDocument struct {
-	SchemaVersion int          `json:"schemaVersion"`
-	MediaType     string       `json:"mediaType"`
-	Config        *descriptor  `json:"config"`
-	Layers        []descriptor `json:"layers"`
-	Manifests     []descriptor `json:"manifests"`
+	SchemaVersion int             `json:"schemaVersion"`
+	MediaType     string          `json:"mediaType"`
+	Config        *descriptor     `json:"config"`
+	Layers        []descriptor    `json:"layers"`
+	Manifests     []descriptor    `json:"manifests"`
+	Subject       json.RawMessage `json:"subject"`
 }
 
 // PutManifest validates and commits a manifest and, when reference is a tag,
 // moves that tag. Everything the manifest references must already have been
 // uploaded to this repository. Tags are mutable; digests are immutable.
 func (s *Service) PutManifest(ctx context.Context, principal Principal, workspace, repository, image, reference, contentType string, body []byte) (string, error) {
+	digest, _, err := s.PutManifestWithSubject(ctx, principal, workspace, repository, image, reference, contentType, body)
+	return digest, err
+}
+
+// PutManifestWithSubject also returns the subject acknowledged by the
+// Distribution API after a successful publication.
+func (s *Service) PutManifestWithSubject(ctx context.Context, principal Principal, workspace, repository, image, reference, contentType string, body []byte) (string, string, error) {
 	if !principal.CanWrite {
-		return "", ErrUnauthorized
+		return "", "", ErrUnauthorized
 	}
 	if !ValidImageName(image) {
-		return "", ErrNameInvalid
+		return "", "", ErrNameInvalid
 	}
 	if len(body) < 2 || len(body) > MaxManifestBytes {
-		return "", ErrManifestInvalid
+		return "", "", ErrManifestInvalid
 	}
 	sum := sha256.Sum256(body)
 	digest := "sha256:" + hex.EncodeToString(sum[:])
@@ -495,25 +502,25 @@ func (s *Service) PutManifest(ctx context.Context, principal Principal, workspac
 	switch {
 	case ValidDigest(reference):
 		if reference != digest {
-			return "", ErrDigestInvalid
+			return "", "", ErrDigestInvalid
 		}
 	case ValidTag(reference):
 		tag = reference
 	default:
-		return "", ErrManifestInvalid
+		return "", "", ErrManifestInvalid
 	}
-	mediaType, blobs, children, err := parseManifest(body, contentType)
+	mediaType, blobs, children, subject, err := parseManifest(body, contentType)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	queued := false
 	err = s.repos.WithOCIWriteTokenTransaction(ctx, principal.bearer, workspace, repository, func(tx *sql.Tx, user string) error {
 		if err := s.requireReferences(ctx, tx, repository, blobs, children); err != nil {
 			return err
 		}
-		var known bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM registry_oci_manifests WHERE repository_id = `+s.bind(1)+` AND digest = `+s.bind(2)+`)`, repository, digest).Scan(&known); err != nil {
-			return ErrUnavailable
+		known, err := s.checkManifestMediaType(ctx, tx, repository, digest, mediaType)
+		if err != nil {
+			return err
 		}
 		if !known {
 			required, err := s.reviewRequired(ctx, tx, workspace, repository)
@@ -530,21 +537,36 @@ func (s *Service) PutManifest(ctx context.Context, principal Principal, workspac
 		return s.commitManifest(ctx, tx, user, workspace, repository, image, tag, digest, mediaType, body, blobs, children, known)
 	})
 	if err != nil {
-		return "", writeError(err)
+		return "", "", writeError(err)
 	}
 	if queued {
-		return "", ErrReviewPending
+		return "", "", ErrReviewPending
 	}
-	return digest, nil
+	return digest, subject, nil
+}
+
+func (s *Service) checkManifestMediaType(ctx context.Context, tx *sql.Tx, repository, digest, mediaType string) (bool, error) {
+	var stored string
+	err := tx.QueryRowContext(ctx, `SELECT media_type FROM registry_oci_manifests WHERE repository_id = `+s.bind(1)+` AND digest = `+s.bind(2), repository, digest).Scan(&stored)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, ErrUnavailable
+	}
+	if stored != mediaType {
+		return false, ErrManifestInvalid
+	}
+	return true, nil
 }
 
 // parseManifest validates a manifest document and returns its media type and
-// the blobs (image manifest) or child manifests (index) it references.
-func parseManifest(body []byte, contentType string) (string, []string, []string, error) {
+// the blobs, child manifests and optional subject it references. A subject
+// is a weak association: it can be uploaded after its referrer.
+func parseManifest(body []byte, contentType string) (string, []string, []string, string, error) {
 	var document manifestDocument
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	if err := decoder.Decode(&document); err != nil || decoder.More() || document.SchemaVersion != 2 {
-		return "", nil, nil, ErrManifestInvalid
+	if err := json.Unmarshal(body, &document); err != nil || document.SchemaVersion != 2 {
+		return "", nil, nil, "", ErrManifestInvalid
 	}
 	mediaType := contentType
 	if mediaType == "" {
@@ -552,33 +574,41 @@ func parseManifest(body []byte, contentType string) (string, []string, []string,
 	}
 	isIndex, known := manifestMediaTypes[mediaType]
 	if !known || (document.MediaType != "" && document.MediaType != mediaType) {
-		return "", nil, nil, ErrManifestInvalid
+		return "", nil, nil, "", ErrManifestInvalid
+	}
+	subject := ""
+	if manifest.SupportsSubject(mediaType) {
+		var valid bool
+		subject, valid = manifest.SubjectDigest(document.Subject)
+		if !valid {
+			return "", nil, nil, "", ErrManifestInvalid
+		}
 	}
 	var blobs, children []string
 	if isIndex {
 		if document.Config != nil || len(document.Layers) != 0 || len(document.Manifests) > maxReferences {
-			return "", nil, nil, ErrManifestInvalid
+			return "", nil, nil, "", ErrManifestInvalid
 		}
 		for _, child := range document.Manifests {
 			if !ValidDigest(child.Digest) {
-				return "", nil, nil, ErrManifestInvalid
+				return "", nil, nil, "", ErrManifestInvalid
 			}
 			children = append(children, child.Digest)
 		}
 	} else {
 		if document.Config == nil || len(document.Manifests) != 0 || len(document.Layers) > maxReferences {
-			return "", nil, nil, ErrManifestInvalid
+			return "", nil, nil, "", ErrManifestInvalid
 		}
 		for _, item := range append([]descriptor{*document.Config}, document.Layers...) {
 			// Foreign layers would make the registry vouch for bytes it does
 			// not hold.
 			if !ValidDigest(item.Digest) || len(item.URLs) != 0 || item.Size == nil || *item.Size < 0 {
-				return "", nil, nil, ErrManifestInvalid
+				return "", nil, nil, "", ErrManifestInvalid
 			}
 			blobs = append(blobs, item.Digest)
 		}
 	}
-	return mediaType, blobs, children, nil
+	return mediaType, blobs, children, subject, nil
 }
 
 // requireReferences checks that everything a manifest references is already
@@ -616,6 +646,13 @@ func (s *Service) commitManifest(ctx context.Context, tx *sql.Tx, user, workspac
 		query := `INSERT INTO registry_oci_manifests (repository_id, workspace_id, digest, media_type, content, created_by, created_at_ms) VALUES (` + s.binds(7) + `)`
 		if _, err := tx.ExecContext(ctx, query, repository, workspace, digest, mediaType, body, user, now); err != nil {
 			return ErrUnavailable
+		}
+		subject, ref := manifest.ParseReferrer(mediaType, digest, body)
+		if subject != "" {
+			query := `INSERT INTO registry_oci_referrers (repository_id, digest, subject_digest, artifact_type_hash) VALUES (` + s.binds(4) + `)`
+			if _, err := tx.ExecContext(ctx, query, repository, digest, subject, manifest.ArtifactTypeKey(ref.ArtifactType)); err != nil {
+				return ErrUnavailable
+			}
 		}
 	}
 	if tag != "" {

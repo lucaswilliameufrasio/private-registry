@@ -68,8 +68,7 @@ func migrateWithFS(
 	if driver == config.Postgres {
 		dialect = goose.DialectPostgres
 	}
-	provider, err := goose.NewProvider(dialect, db, engineFS,
-		goose.WithDisableGlobalRegistry(true), goose.WithLogger(goose.NopLogger()))
+	provider, err := newMigrationProvider(db, driver, dialect, engineFS)
 	if err != nil {
 		return Report{}, errors.New("database migrations could not be loaded")
 	}
@@ -81,6 +80,11 @@ func migrateWithFS(
 	checksums, err := migrationChecksums(engineFS, sources)
 	if err != nil {
 		return Report{}, err
+	}
+	if _, indexing := checksums[ociReferrersVersion]; indexing {
+		if _, prerequisite := checksums[50]; !prerequisite {
+			return Report{}, errors.New("OCI referrers migration 51 requires the migration 50 source")
+		}
 	}
 
 	unlock, err := acquireMigrationLock(ctx, db, driver, cfg.DatabaseDSN)
@@ -119,7 +123,7 @@ func migrateWithFS(
 			return Report{}, errors.New("database migration attempt could not be recorded")
 		}
 		var migrationErr error
-		if driver == config.SQLite && (version == 18 || version == 25 || version == 33 || version == 41) {
+		if driver == config.SQLite && (version == 18 || version == 25 || version == 33 || version == 41 || version == 48) {
 			migrationErr = runSQLiteRepositoryRebuild(ctx, cfg, engineFS, version)
 		} else {
 			_, migrationErr = provider.UpByOne(ctx)

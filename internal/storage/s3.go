@@ -167,7 +167,12 @@ func (s *S3) Delete(ctx context.Context, key ObjectKey) error {
 	if err != nil {
 		return err
 	}
-	if _, err := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(name)}); err != nil {
+	// A successful retry cannot establish that an earlier request with an
+	// uncertain result has stopped. Surface that uncertainty to the collector.
+	_, err = s.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(name)}, func(options *s3.Options) {
+		options.Retryer = aws.NopRetryer{}
+	})
+	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}

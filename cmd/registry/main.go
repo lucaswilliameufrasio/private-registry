@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"os/user"
@@ -22,6 +23,7 @@ import (
 
 	"filippo.io/age"
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/google/uuid"
 	"github.com/lucaswilliameufrasio/sqlite-replication-go/storages3"
 	"golang.org/x/term"
 
@@ -35,15 +37,18 @@ import (
 	"private-registry/internal/email"
 	"private-registry/internal/fullbackup"
 	"private-registry/internal/gomod"
+	"private-registry/internal/hexregistry"
 	"private-registry/internal/jobs"
 	"private-registry/internal/maintenance"
 	"private-registry/internal/migrations"
 	"private-registry/internal/npm"
 	"private-registry/internal/objectmaint"
 	"private-registry/internal/oci"
+	"private-registry/internal/postgreslock"
 	"private-registry/internal/pub"
 	"private-registry/internal/replication"
 	"private-registry/internal/repositories"
+	"private-registry/internal/sandbox"
 	"private-registry/internal/secrets"
 	"private-registry/internal/server"
 	"private-registry/internal/storage"
@@ -57,6 +62,14 @@ const (
 )
 
 func main() {
+	if err := sandbox.Enter(); err != nil {
+		slog.Error("registry egress sandbox failed", "error", err)
+		os.Exit(1)
+	}
+	runCLI()
+}
+
+func runCLI() {
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -69,14 +82,25 @@ func main() {
 
 func run(ctx context.Context, args []string, logger *slog.Logger) (err error) {
 	apply := false
+	var stoppedRun uuid.UUID
+	if len(args) > 0 && args[0] == "recover-object-maintenance" {
+		if len(args) != 3 || args[1] != "--confirm-stopped" {
+			return errors.New("usage: registry recover-object-maintenance --confirm-stopped RUN_ID")
+		}
+		id, err := uuid.Parse(args[2])
+		if err != nil || id == uuid.Nil || id.String() != args[2] {
+			return errors.New("a canonical object operation run UUID is required")
+		}
+		stoppedRun, args = id, args[:1]
+	}
 	if len(args) == 2 && args[0] == "collect-objects" && args[1] == "--apply" {
 		apply, args = true, args[:1]
 	}
 	if len(args) >= 1 && (args[0] == "backup" || args[0] == "verify-backup" || args[0] == "restore-backup") {
 		return runBackupCommand(ctx, args[0], args[1:], logger)
 	}
-	if len(args) != 1 || (args[0] != "serve" && args[0] != "migrate" && args[0] != "bootstrap-admin" && args[0] != "init-master-key" && args[0] != "recover-admin" && args[0] != "restore-database" && args[0] != "migrate-objects" && args[0] != "collect-objects") {
-		return errors.New("usage: registry {serve|migrate|bootstrap-admin|recover-admin|init-master-key|restore-database|migrate-objects|collect-objects [--apply]|backup|verify-backup|restore-backup}")
+	if len(args) != 1 || (args[0] != "serve" && args[0] != "migrate" && args[0] != "bootstrap-admin" && args[0] != "init-master-key" && args[0] != "recover-admin" && args[0] != "restore-database" && args[0] != "migrate-objects" && args[0] != "collect-objects" && args[0] != "recover-object-maintenance") {
+		return errors.New("usage: registry {serve|migrate|bootstrap-admin|recover-admin|init-master-key|restore-database|migrate-objects|collect-objects [--apply]|recover-object-maintenance --confirm-stopped RUN_ID|backup|verify-backup|restore-backup}")
 	}
 	if logger == nil {
 		return errors.New("logger is required")
@@ -110,6 +134,9 @@ func run(ctx context.Context, args []string, logger *slog.Logger) (err error) {
 		// Must run before anything opens the database: opening creates it.
 		return runRestoreDatabase(ctx, cfg, logger)
 	}
+	if stoppedRun != uuid.Nil && cfg.DatabaseDriver == config.SQLite {
+		return recoverObjectMaintenance(ctx, nil, cfg, logger, stoppedRun)
+	}
 
 	db, err := database.Open(ctx, cfg)
 	if err != nil {
@@ -119,6 +146,9 @@ func run(ctx context.Context, args []string, logger *slog.Logger) (err error) {
 		err = errors.Join(err, db.Close())
 	}()
 
+	if stoppedRun != uuid.Nil {
+		return recoverObjectMaintenance(ctx, db, cfg, logger, stoppedRun)
+	}
 	if args[0] == "migrate-objects" || args[0] == "collect-objects" {
 		return runObjectMaintenance(ctx, db, cfg, logger, args[0], apply)
 	}
@@ -157,6 +187,45 @@ func run(ctx context.Context, args []string, logger *slog.Logger) (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, instanceLock.Release()) }()
+	if cfg.DatabaseDriver == config.SQLite {
+		if err := objectmaint.CheckLocalReservation(cfg.DataDir); err != nil {
+			return err
+		}
+	}
+	var lockLoss context.Context
+	// An error after starting work may leave handlers or workers active.
+	drained := true
+	if cfg.DatabaseDriver == config.Postgres {
+		lock, lockErr := postgreslock.Acquire(ctx, cfg)
+		if lockErr != nil {
+			return lockErr
+		}
+		lockLoss = lock.Loss()
+		defer func() {
+			closeErr := lock.Close()
+			if cause := context.Cause(lockLoss); cause != nil && !errors.Is(err, cause) {
+				err = errors.Join(err, cause)
+			}
+			err = errors.Join(err, closeErr)
+		}()
+		runID, reserveErr := lock.BeginObjectRun(ctx, "serve")
+		if reserveErr != nil {
+			return reserveErr
+		}
+		logger.Info("PostgreSQL object operation reserved", "operation", "serve", "run_id", runID)
+		defer func() {
+			if drained && lockLoss.Err() == nil {
+				err = errors.Join(err, lock.CompleteObjectRun(context.WithoutCancel(ctx), runID))
+			} else {
+				logger.Error("PostgreSQL object operation remains reserved", "operation", "serve", "run_id", runID)
+			}
+		}()
+		serveCtx, stopServe := context.WithCancel(ctx)
+		defer stopServe()
+		stopOnLockLoss := context.AfterFunc(lockLoss, stopServe)
+		defer stopOnLockLoss()
+		ctx = serveCtx
+	}
 	masterKey, err := secrets.LoadMasterKeyFile(cfg.MasterKeyFile, cfg.DataDir)
 	if err != nil {
 		return err
@@ -246,6 +315,10 @@ func run(ctx context.Context, args []string, logger *slog.Logger) (err error) {
 	}
 	if outbox != nil {
 		httpConfig.Email = outbox
+	}
+	directory, err := configureAuthentik(ctx, db, cfg, authentication, &httpConfig)
+	if err != nil {
+		return err
 	}
 	var ociCollector *oci.Service
 	// A repository of an opt-in format can only be created while its
@@ -343,6 +416,14 @@ func run(ctx context.Context, args []string, logger *slog.Logger) (err error) {
 		httpConfig.PubReadProtocol = true
 		httpConfig.PubWriteProtocol = &server.PubWriteProtocolConfig{StagingDirectory: pubStaging, MaxArchiveBytes: maxArchive, MaxConcurrent: concurrent, Limits: limits}
 	}
+	if cfg.HexEnabled {
+		hexService, err := hexregistry.New(repositoryService, cfg.DatabaseDriver, objectStore, &masterKey)
+		if err != nil {
+			return err
+		}
+		httpConfig.Hex = hexService
+		enabledFormats = append(enabledFormats, repositories.FormatHex)
+	}
 	if err := repositoryService.EnableFormatCreation(enabledFormats...); err != nil {
 		return err
 	}
@@ -395,13 +476,27 @@ func run(ctx context.Context, args []string, logger *slog.Logger) (err error) {
 		return err
 	}
 
+	if lockLoss != nil {
+		handler = stopRequestsOnLockLoss(handler, lockLoss)
+		if cause := context.Cause(lockLoss); cause != nil {
+			return cause
+		}
+	}
 	listener, err := net.Listen("tcp", cfg.ListenAddress)
 	if err != nil {
 		return errors.Join(errors.New("HTTP listener could not be opened"), err)
 	}
 	workerCtx, stopWorker := context.WithCancel(ctx)
+	drained = false
 	workerDone := make(chan struct{})
 	var workers sync.WaitGroup
+	if directory != nil {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			directory.Run(workerCtx, logger)
+		}()
+	}
 	for _, worker := range []*maintenance.UploadExpiration{expirationWorker, goExpirationWorker, cargoExpirationWorker} {
 		workers.Add(1)
 		go func() {
@@ -454,8 +549,23 @@ func run(ctx context.Context, args []string, logger *slog.Logger) (err error) {
 	if serveErr != nil {
 		return errors.Join(errors.New("HTTP server failed"), serveErr)
 	}
+	drained = true
 	logger.Info("registry HTTP server stopped")
 	return nil
+}
+
+func stopRequestsOnLockLoss(handler http.Handler, lockLoss context.Context) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestCtx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		stop := context.AfterFunc(lockLoss, cancel)
+		defer stop()
+		if lockLoss.Err() != nil {
+			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		handler.ServeHTTP(w, r.WithContext(requestCtx))
+	})
 }
 
 const (
@@ -613,45 +723,155 @@ func runRestoreDatabase(ctx context.Context, cfg config.Config, logger *slog.Log
 	return nil
 }
 
-// runObjectMaintenance runs offline object commands while holding the
-// instance lock that serve also takes.
-func runObjectMaintenance(ctx context.Context, db *sql.DB, cfg config.Config, logger *slog.Logger, command string, apply bool) (err error) {
-	if err := verifyServeSchema(ctx, db, cfg.DatabaseDriver); err != nil {
-		return err
-	}
+func runObjectMaintenance(ctx context.Context, db *sql.DB, cfg config.Config, logger *slog.Logger, command string, apply bool) error {
+	return withObjectMaintenance(ctx, db, cfg, logger, func(ctx context.Context, reservePostgres func() error) error {
+		if command == "migrate-objects" {
+			return copyStoredObjects(ctx, cfg, logger)
+		}
+		store, err := openObjectStore(cfg)
+		if err != nil {
+			return err
+		}
+		if apply {
+			if err := reservePostgres(); err != nil {
+				return err
+			}
+		}
+		return collectStoredObjects(ctx, db, cfg, logger, store, apply)
+	})
+}
+
+// withObjectMaintenance holds the offline locks and reserves destructive
+// PostgreSQL runs before reading any references. SQLite + S3 reserves lazily
+// inside collection, just before deleting.
+func withObjectMaintenance(ctx context.Context, db *sql.DB, cfg config.Config, logger *slog.Logger, work func(context.Context, func() error) error) (err error) {
 	lock, err := objectmaint.AcquireInstanceLock(cfg.DataDir)
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, lock.Release()) }()
-	if command == "migrate-objects" {
-		if cfg.Storage.Driver != config.StorageS3 {
-			return errors.New("migrate-objects copies the filesystem object store into S3; configure REGISTRY_STORAGE_DRIVER=s3 and its destination first")
-		}
-		source, err := storage.NewFileSystem(filepath.Join(cfg.DataDir, "object-store"))
-		if err != nil {
+	if cfg.DatabaseDriver == config.SQLite {
+		if err := objectmaint.CheckLocalReservation(cfg.DataDir); err != nil {
 			return err
 		}
-		destination, err := openObjectStore(cfg)
-		if err != nil {
-			return err
-		}
-		report, err := objectmaint.Copy(ctx, source, destination, config.MaxConfiguredUploadBytes, func(progress objectmaint.CopyReport) {
-			logger.Info("objects copied so far", "objects", progress.Copied, "bytes", progress.Bytes)
-		})
-		if err != nil {
-			return err
-		}
-		logger.Info("object migration complete; the filesystem copy was kept", "objects", report.Copied, "bytes", report.Bytes)
-		return nil
 	}
-	store, err := openObjectStore(cfg)
+	var instance *postgreslock.Lock
+	if cfg.DatabaseDriver == config.Postgres {
+		instance, err = postgreslock.Acquire(ctx, cfg)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			closeErr := instance.Close()
+			err = errors.Join(err, context.Cause(instance.Loss()), closeErr)
+		}()
+		workCtx, cancelWork := context.WithCancelCause(ctx)
+		defer cancelWork(nil)
+		stop := context.AfterFunc(instance.Loss(), func() {
+			cancelWork(context.Cause(instance.Loss()))
+		})
+		defer stop()
+		ctx = workCtx
+	}
+	var runID uuid.UUID
+	err = objectmaint.WithSourceLock(ctx, cfg, true, func(ctx context.Context) error {
+		if err := verifyServeSchema(ctx, db, cfg.DatabaseDriver); err != nil {
+			return err
+		}
+		return work(ctx, func() error {
+			if instance == nil {
+				return nil
+			}
+			var err error
+			runID, err = instance.BeginObjectRun(ctx, "collect-objects")
+			if err != nil {
+				return err
+			}
+			logger.Info("PostgreSQL object operation reserved", "operation", "collect-objects", "run_id", runID)
+			return nil
+		})
+	})
+	if runID != uuid.Nil {
+		err = errors.Join(err, context.Cause(ctx), context.Cause(instance.Loss()))
+		if err != nil {
+			return errors.Join(err, fmt.Errorf("PostgreSQL collect-objects run %s remains reserved", runID))
+		}
+		return instance.CompleteObjectRun(ctx, runID)
+	}
+	return err
+}
+
+func recoverObjectMaintenance(ctx context.Context, db *sql.DB, cfg config.Config, logger *slog.Logger, id uuid.UUID) (err error) {
+	if cfg.DatabaseDriver == config.Postgres {
+		if err := verifyServeSchema(ctx, db, cfg.DatabaseDriver); err != nil {
+			return err
+		}
+	}
+	local, err := objectmaint.AcquireInstanceLock(cfg.DataDir)
 	if err != nil {
 		return err
 	}
+	defer func() { err = errors.Join(err, local.Release()) }()
+	if cfg.DatabaseDriver == config.SQLite {
+		return objectmaint.WithSourceLock(ctx, cfg, true, func(ctx context.Context) error {
+			if err := context.Cause(ctx); err != nil {
+				return err
+			}
+			if err := objectmaint.ReleaseLocalReservation(cfg.DataDir, id); err != nil {
+				return err
+			}
+			logger.Info("operator released SQLite object operation", "run_id", id)
+			return nil
+		})
+	}
+	instance, err := postgreslock.Acquire(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, instance.Close()) }()
+	return objectmaint.WithSourceLock(ctx, cfg, true, func(ctx context.Context) error {
+		if err := instance.ReleaseStoppedObjectRun(ctx, id); err != nil {
+			return err
+		}
+		logger.Info("operator released PostgreSQL object operation", "run_id", id)
+		return nil
+	})
+}
+
+func copyStoredObjects(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
+	if cfg.Storage.Driver != config.StorageS3 {
+		return errors.New("migrate-objects copies the filesystem object store into S3; configure REGISTRY_STORAGE_DRIVER=s3 and its destination first")
+	}
+	source, err := storage.NewFileSystem(filepath.Join(cfg.DataDir, "object-store"))
+	if err != nil {
+		return err
+	}
+	destination, err := openObjectStore(cfg)
+	if err != nil {
+		return err
+	}
+	report, err := objectmaint.Copy(ctx, source, destination, config.MaxConfiguredUploadBytes, func(progress objectmaint.CopyReport) {
+		logger.Info("objects copied so far", "objects", progress.Copied, "bytes", progress.Bytes)
+	})
+	if err != nil {
+		return err
+	}
+	logger.Info("object migration complete; the filesystem copy was kept", "objects", report.Copied, "bytes", report.Bytes)
+	return nil
+}
+
+func collectStoredObjects(ctx context.Context, db *sql.DB, cfg config.Config, logger *slog.Logger, store storage.Driver, apply bool) error {
 	walkCtx, cancel := context.WithTimeout(ctx, 6*time.Hour)
 	defer cancel()
-	report, err := objectmaint.Collect(walkCtx, db, cfg.DatabaseDriver, store, time.Now(), objectCollectionGrace, apply)
+	var report objectmaint.CollectionReport
+	var err error
+	if apply && cfg.DatabaseDriver == config.SQLite && cfg.Storage.Driver == config.StorageS3 {
+		report, err = objectmaint.CollectSQLiteS3(walkCtx, db, cfg.DataDir, store, time.Now(), objectCollectionGrace, func(id uuid.UUID) {
+			logger.Info("SQLite object operation reserved", "operation", "collect-objects", "run_id", id)
+		})
+	} else {
+		report, err = objectmaint.Collect(walkCtx, db, cfg.DatabaseDriver, store, time.Now(), objectCollectionGrace, apply)
+	}
 	logger.Info("object collection", "apply", apply, "scanned", report.Scanned, "referenced", report.Referenced, "too_recent", report.TooRecent, "unreferenced", report.Unreferenced, "unreferenced_bytes", report.UnrefBytes, "deleted", report.Deleted, "deleted_bytes", report.DeletedBytes)
 	if err != nil {
 		return err
@@ -694,9 +914,9 @@ func runBackupCommand(ctx context.Context, command string, args []string, logger
 
 	switch command {
 	case "backup":
-		recipient, err := age.ParseX25519Recipient(cfg.Backup.Recipient)
+		recipient, err := age.ParseHybridRecipient(cfg.Backup.Recipient)
 		if err != nil {
-			return errors.New("REGISTRY_BACKUP_AGE_RECIPIENT is not a valid age recipient")
+			return errors.New("REGISTRY_BACKUP_AGE_RECIPIENT is not a post-quantum age1pq1 recipient")
 		}
 		db, err := database.Open(runCtx, cfg)
 		if err != nil {
@@ -710,9 +930,11 @@ func runBackupCommand(ctx context.Context, command string, args []string, logger
 		if err != nil {
 			return err
 		}
-		report, err := fullbackup.Run(runCtx, fullbackup.Options{DB: db, Driver: cfg.DatabaseDriver, DSN: cfg.DatabaseDSN, Store: store, Bucket: bucket, Recipient: recipient, PgDump: cfg.Backup.PgDump, Staging: staging, Retain: cfg.Backup.Retain})
-		logger.Info("backup", "id", report.ID, "objects", report.Objects, "objects_uploaded", report.ObjectsUploaded, "bytes_uploaded", report.BytesUploaded, "database_bytes", report.DatabaseBytes, "removed_backups", report.Removed)
-		return err
+		return objectmaint.WithSourceLock(runCtx, cfg, false, func(ctx context.Context) error {
+			report, err := fullbackup.Run(ctx, fullbackup.Options{DB: db, Driver: cfg.DatabaseDriver, DSN: cfg.DatabaseDSN, Store: store, Bucket: bucket, Recipient: recipient, PgDump: cfg.Backup.PgDump, Staging: staging, Retain: cfg.Backup.Retain})
+			logger.Info("backup", "id", report.ID, "objects", report.Objects, "objects_uploaded", report.ObjectsUploaded, "bytes_uploaded", report.BytesUploaded, "database_bytes", report.DatabaseBytes, "removed_backups", report.Removed)
+			return err
+		})
 	case "verify-backup":
 		identity, err := loadAgeIdentity(*identityPath)
 		if err != nil {
@@ -749,6 +971,11 @@ func runBackupCommand(ctx context.Context, command string, args []string, logger
 			return err
 		}
 		defer func() { err = errors.Join(err, lock.Release()) }()
+		if cfg.DatabaseDriver == config.SQLite {
+			if err := objectmaint.CheckLocalReservation(cfg.DataDir); err != nil {
+				return err
+			}
+		}
 		report, err := fullbackup.Restore(runCtx, options)
 		if err != nil {
 			return err

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -121,6 +122,68 @@ func TestPersonalTokenFailuresAreBoundedAndSeparateFromPassword(t *testing.T) {
 	fixture.now = fixture.now.Add(windowDuration + time.Second)
 	if _, err := fixture.limiter.BeginPersonalToken(ctx, "192.0.2.44"); err != nil {
 		t.Fatalf("token source did not recover after window: %v", err)
+	}
+}
+
+func TestPersonalTokenAttemptSamplesTimeAfterWaiting(t *testing.T) {
+	fixture := newSQLiteFixture(t)
+	fixture.db.SetMaxOpenConns(1)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	const source = "192.0.2.44"
+	var now atomic.Int64
+	now.Store(fixture.now.Unix())
+	fixture.limiter.now = func() time.Time { return time.Unix(now.Load(), 0) }
+
+	tx, err := fixture.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if err := lockCapacity(ctx, tx, config.SQLite); err != nil {
+		t.Fatal(err)
+	}
+
+	waitCount := fixture.db.Stats().WaitCount
+	result := make(chan error, 1)
+	go func() {
+		_, err := fixture.limiter.BeginPersonalToken(ctx, source)
+		result <- err
+	}()
+
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for fixture.db.Stats().WaitCount == waitCount {
+		select {
+		case <-ctx.Done():
+			t.Fatal("personal token attempt did not wait for the sole connection")
+		case <-ticker.C:
+		}
+	}
+	// The request is already waiting when a newer attempt is committed.
+	newer := now.Add(1)
+	key := bucketKey("personal-token-source", source)
+	if err := insertBucket(ctx, tx, config.SQLite, key, []int64{newer}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-result; err != nil {
+		t.Fatalf("waiting attempt rejected a timestamp that was current when it acquired the lock: %v", err)
+	}
+	for range personalTokenSourceLimit - 2 {
+		if _, err := fixture.limiter.BeginPersonalToken(ctx, source); err != nil {
+			t.Fatalf("attempt below the limit failed: %v", err)
+		}
+	}
+	if _, err := fixture.limiter.BeginPersonalToken(ctx, source); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("both concurrent attempts should still count toward the limit: %v", err)
+	}
+	now.Add(-1)
+	if _, err := fixture.limiter.BeginPersonalToken(ctx, source); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("a genuinely future timestamp did not fail closed: %v", err)
 	}
 }
 

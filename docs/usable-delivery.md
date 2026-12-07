@@ -1,6 +1,6 @@
 # Entrega utilizável — Cargo, npm, Pub e OCI
 
-**Atualizado:** 12/11/2026 · **Schema:** v45
+O schema de cada versão é definido pelas [migrations do binário](../internal/migrations/sql). Ao atualizar, use `registry migrate` do mesmo binário que executará `serve`.
 
 Esta é a primeira entrega pensada para uso experimental de ponta a ponta. Ela **não é a v1** descrita em [development-plan.md](development-plan.md): o escopo foi reduzido por decisão do proprietário para quatro formatos, storage em objeto e login opcional via Muira. O que continua faltando para a v1 está em [O que esta entrega não cobre](#o-que-esta-entrega-não-cobre) e no [roadmap](roadmap.md).
 
@@ -13,38 +13,42 @@ Tudo aqui é opt-in e experimental. Há backup completo cifrado com verificaçã
 | Cargo (sparse) | `REGISTRY_EXPERIMENTAL_CARGO=true` | Cargo 1.99.0: publish de dois crates (um com dependência privada) e build de um consumidor, usando o provider `registryctl` | [ADR 0031](adr/0031-cargo-publication-boundary.md) |
 | npm | `REGISTRY_EXPERIMENTAL_NPM=true` | npm: publish e install de pacote scoped | [ADR 0039](adr/0039-npm-publication-boundary.md) |
 | Pub (Dart) | `REGISTRY_EXPERIMENTAL_PUB=true` | Dart: publish e `pub get` | [ADR 0042](adr/0042-pub-catalog-boundary.md) |
-| OCI | `REGISTRY_EXPERIMENTAL_OCI=true` | ORAS 1.3.4: push, pull, tags, retag. **Docker não comprovado** | [ADR 0044](adr/0044-own-oci-adapter.md) |
+| OCI | `REGISTRY_EXPERIMENTAL_OCI=true` | ORAS: push, pull, tags e retag. Docker rootless: login, push e pull de imagem de uma camada | [ADR 0044](adr/0044-own-oci-adapter.md) |
 | Storage S3 compatível | `REGISTRY_STORAGE_DRIVER=s3` | npm pelo `serve` com bucket Floci. **R2/B2/S3 reais não comprovados** | [ADR 0019](adr/0019-s3-content-driver.md) |
 | DR do banco | `REGISTRY_REPLICATION_ENABLED=true` | Ensaio de desastre pelos comandos reais, bucket Floci. **Provedor real não comprovado** | [ADR 0045](adr/0045-sqlite-replication-disaster-recovery.md) |
 | Login Muira | `REGISTRY_MUIRA_ENABLED=true` | Provedor OIDC sintético. **Muira real não comprovado** | [ADR 0043](adr/0043-muira-identity-boundary.md) |
 
-Arquivos genéricos e módulos Go continuam disponíveis como antes. Hex não faz parte desta entrega.
+Arquivos genéricos e módulos Go continuam disponíveis. O [adapter Hex](hex.md) é opt-in (`REGISTRY_HEX_ENABLED=true`): a API recebe o tarball de `mix hex.build` e, após revisão, Mix e Rebar3 podem consumir as dependências pelo índice assinado.
 
 Todas as jornadas com cliente real passam pelo comando `serve` de verdade, atrás de um front TLS local, e preparam usuário, grants e tokens direto no banco/serviço: elas provam o protocolo, não a jornada administrativa pela API.
 
 ## Interface web
 
+Na aba **Revisões** de um repositório Cargo, npm ou Pub, o revisor pode baixar o arquivo submetido e aprovar ou rejeitar a publicação. O revisor delegado também pode abrir a fila pelo ID, mesmo sem acesso à administração da política. Para OCI, a interface permite revisar manifests, configurar tags imutáveis e remover tags ou manifests.
+
+Administradores podem consultar o uso e configurar quotas de workspace e de repositório genérico, alterar a visibilidade e reenfileirar tarefas com falha ou liberar tarefas retidas após restauração. No repositório genérico, é possível enviar um arquivo, publicar o artefato e gerar um link temporário de download.
+
 Abra a origem canônica (`https://registry.example.com/`) no navegador. Dá para entrar com senha, passkey ou Muira; criar workspaces e repositórios; ver como configurar cada cliente; conceder acesso; emitir tokens; convidar pessoas; configurar CI com contas de serviço e trusted publishing; revisar imagens OCI; gerenciar TOTP e passkeys; e, para administradores, ligar o cadastro por convite, ver a replicação e gerar links de recuperação. O que não está na interface continua pela API. Ver [ADR 0052](adr/0052-web-interface.md).
 
 ## Subindo uma instância
 
-O servidor fica atrás de um proxy que termina TLS. A administração do dia a dia está na interface web; o restante é pela API HTTP.
+O servidor fica atrás de um proxy que termina TLS. Prepare o launcher e a lista de destinos conforme a [política de saída no Linux](egress-sandbox.md). Use um namespace novo para cada invocação, inclusive nas operações de backup e manutenção descritas abaixo. A administração do dia a dia está na interface web; o restante é pela API HTTP.
 
 ```sh
 export REGISTRY_DATA_DIR=/var/lib/registry
 export REGISTRY_MASTER_KEY_FILE=/etc/registry/master.key      # fora do data dir
 export REGISTRY_CANONICAL_ORIGIN=https://registry.example.com
 export REGISTRY_ASSET_ORIGIN=https://assets.registry.example.com
-export REGISTRY_TRUSTED_PROXIES=127.0.0.1
+# Configure REGISTRY_TRUSTED_PROXIES com o IP do proxy visto pelo registry.
 export REGISTRY_EXPERIMENTAL_CARGO=true
 export REGISTRY_EXPERIMENTAL_NPM=true
 export REGISTRY_EXPERIMENTAL_PUB=true
 export REGISTRY_EXPERIMENTAL_OCI=true
 
-registry init-master-key
-registry migrate            # sempre explícito; o serve nunca migra
-registry bootstrap-admin    # interativo, cria o primeiro administrador
-registry serve
+registry_offline init-master-key
+registry_offline migrate            # sempre explícito; o serve nunca migra
+registry_offline bootstrap-admin    # interativo, cria o primeiro administrador
+# Suba serve com a publicação da porta pelo launcher descrito no guia de egress.
 ```
 
 Migrations continuam em Goose, aplicadas só por `registry migrate`. A v41 reconstrói `registry_repositories` no SQLite para aceitar o formato `oci`; pare o servidor antes de migrar.
@@ -68,8 +72,11 @@ export REGISTRY_S3_DNS_SERVER=1.1.1.1:53                       # obrigatório pa
 - Todos os formatos passam a guardar os bytes no bucket. **Continuam em disco local:** o banco SQLite, `<data>/s3-staging` (cada leitura e escrita baixa/gera o objeto inteiro ali para verificar o SHA-256) e os stagings de upload dos formatos. Reserve disco para isso: o teto do staging S3 é `(2 × 1 GiB + 1) × REGISTRY_S3_MAX_CONCURRENT` (default 8).
 - Para migrar uma instância que já tem dados em filesystem: pare o `serve`, configure as variáveis acima e rode `registry migrate-objects` (verificado, repetível, não apaga a cópia local). Depois suba o `serve` e, quando estiver satisfeito, remova `<data>/object-store`. Ver [ADR 0047](adr/0047-offline-object-maintenance.md).
 - Antes de confiar num provedor, valide nele: escrita condicional `If-None-Match: *` em `PutObject` (nenhum provedor foi verificado aqui; um que ignore a condição enfraquece a imutabilidade para quem tem escrita no bucket), objetos próximos de 1 GiB dentro do limite de 2 minutos por requisição, e comportamento sob falha.
+- Em um **bucket de teste** já criado, `bash scripts/check-s3-conditions.sh HTTPS_ENDPOINT BUCKET REGIÃO` usa a AWS CLI para disputar uma chave aleatória, conferir os bytes vencedores e testar exclusão condicionada ao ETag. Restrinja a identidade da CLI ao prefixo `registry-qualification/`; em buckets versionados, inclua também `s3:DeleteObjectVersion` para remover as versões de teste. Em falha, a chave exibida pode permanecer para inspeção. Esse ensaio complementa a publicação e a restauração pelo próprio registry.
 
 ### Login via Muira (opcional)
+
+Para usar Authentik com provisionamento contínuo de usuários e grupos, consulte o [guia de Authentik OIDC e SCIM](authentik-scim.md). Essa integração é configurada separadamente do Muira e vem desativada.
 
 ```sh
 export REGISTRY_MUIRA_ENABLED=true
@@ -122,6 +129,8 @@ Cada pessoa confirma o próprio e-mail em **Conta** na interface (ou `PUT /api/v
 
 A coleta OCI e as expirações só removem referências. Para apagar de fato os objetos que nada referencia, numa janela de manutenção com o `serve` parado: `registry collect-objects` (só relata) e depois `registry collect-objects --apply`. Objetos com menos de 24 h e qualquer objeto ainda referenciado são mantidos.
 
+No PostgreSQL, uma interrupção pode deixar uma reserva ativa e impedir `serve` e novas coletas destrutivas. Use o `run_id` e siga a [retomada da manutenção](adr/0047-offline-object-maintenance.md#retomada-no-postgresql) antes de liberar a reserva.
+
 ### Backups
 
 ```sh
@@ -132,14 +141,29 @@ export REGISTRY_BACKUP_S3_ACCESS_KEY_ID_FILE=/etc/registry/backup-access-key-id
 export REGISTRY_BACKUP_S3_SECRET_ACCESS_KEY_FILE=/etc/registry/backup-secret-access-key
 export REGISTRY_BACKUP_S3_ALLOWED_NETWORKS=<CIDRs do endpoint>
 export REGISTRY_BACKUP_S3_DNS_SERVER=1.1.1.1:53
-export REGISTRY_BACKUP_AGE_RECIPIENT=age1...      # chave pública; a identidade fica fora do servidor
+export REGISTRY_BACKUP_AGE_RECIPIENT=age1pq1...   # chave pública pós-quântica; a identidade fica fora do servidor
 ```
 
-- Gere a chave com `age-keygen -o identity.txt` num lugar seguro; só a linha `age1...` vai para o servidor.
-- Agende `registry backup` (por exemplo diário, por systemd timer). Ele roda com o servidor no ar, funciona com SQLite e PostgreSQL (com `pg_dump` do mesmo major) e mantém os últimos 7 (`REGISTRY_BACKUP_RETAIN`).
+- Gere a chave com `age-keygen -pq -o identity.txt` num lugar seguro; só a linha `age1pq1...` (≈2 KB) vai para o servidor. A identidade `AGE-SECRET-KEY-PQ-1...` continua curta e decifra também os backups antigos X25519.
+- Agende `registry backup` (por exemplo diário, por systemd timer). Ele roda com o servidor no ar, funciona com SQLite e PostgreSQL (com `pg_dump` do mesmo major) e mantém a cópia recém-publicada mais as outras mais recentes até o limite (`REGISTRY_BACKUP_RETAIN`, padrão 7).
 - Agende também `registry verify-backup --identity identity.txt`, de preferência em outro host: ele decifra e confere banco e todos os objetos.
-- Para reconstruir: diretório de dados vazio (ou banco PostgreSQL vazio), mesma configuração, a chave mestra da sua cópia, e `registry restore-backup --identity identity.txt`. Depois `registry serve`.
+- Para reconstruir em outro host, siga o ensaio abaixo antes de liberar tráfego.
 - Use um bucket e, de preferência, um provedor diferentes dos de produção. Detalhes no [ADR 0048](adr/0048-encrypted-installation-backups.md).
+
+#### Ensaio de perda do servidor
+
+Execute os comandos `registry …` abaixo pelo [launcher com política de saída](egress-sandbox.md), no host de origem e no de destino. O `--identity` aponta para um arquivo visível no namespace (por exemplo, em `/keys` quando usar o launcher), e a política precisa incluir o bucket de backup e, quando usados, o PostgreSQL e o storage de destino.
+
+1. Antes do ensaio, publique um pacote de teste e registre sua versão, digest e horário. Guarde fora do host a configuração, a chave mestra, os arquivos de credenciais necessários e a identidade privada `age`. O bucket de backup precisa continuar acessível sem o host original.
+2. Rode `registry backup`. Registre o ID concluído e o horário do snapshot. Do host de recuperação, rode `registry verify-backup --identity /keys/identity.txt --id ID`, substituindo `ID` pelo identificador registrado. Um código de saída diferente de zero interrompe o ensaio.
+3. Prepare uma instalação isolada com o **mesmo binário** e cópias da configuração e chave. Use diretório de dados vazio, storage de destino separado e, no PostgreSQL, banco vazio com `pg_restore` do mesmo major. Não aponte para o banco ou bucket de conteúdo ativo. Mantenha a origem canônica acessível apenas para os clientes do ensaio; não mude o DNS público.
+4. Anote o início da recuperação e rode `registry restore-backup --identity /keys/identity.txt --id ID`. Inicie `registry serve` atrás do proxy TLS isolado. Verifique `/readyz`, entre com a conta de teste e segundo fator e instale o pacote num cliente com cache vazio. Compare o digest ao registrado antes do backup.
+5. Antes de reabrir tráfego, reaplique revogações ocorridas depois do snapshot (contas, sessões, grants e tokens). Verifique que uma credencial revogada não consegue baixar o pacote privado. Se não houver registro confiável das revogações, mantenha o acesso fechado até invalidar ou substituir as credenciais afetadas.
+6. Registre o tempo do início da restauração até o download íntegro (tempo de recuperação) e a diferença entre o instante da perda simulada e o último snapshot recuperável (janela de perda). Repita com cada banco usado na instalação. O sucesso do ensaio SQLite não mede a recuperação do PostgreSQL.
+
+O agendador deve tratar saída não zero de `backup` e `verify-backup` como falha. Monitore também a **idade da última verificação bem-sucedida**: só observar erros não detecta um timer que parou de executar.
+
+Para repetir o ensaio automatizado local, rode `go test -tags=integration -count=1 -timeout=15m -run '^TestTotalLossRecoveryDrill$' -v ./cmd/registry`. Ele usa Floci, PostgreSQL descartável, chaves sintéticas e npm. Em uma execução no checkout de desenvolvimento, da remoção da origem até o login TOTP e instalação npm foram **529 ms em SQLite e 4,897 s em PostgreSQL**. Um pacote pequeno no mesmo host não mede o tempo de recuperação do seu acervo.
 
 ### Disaster recovery do banco (SQLite)
 
@@ -179,19 +203,23 @@ Detalhes no [ADR 0050](adr/0050-account-recovery.md).
 
 ### Publicação por CI
 
-Crie uma conta de serviço (`POST /api/v1/workspaces/{w}/service-accounts` com `{"description":"..."}`) e dê a ela os grants de repositório. Então:
+Os exemplos publicam o pacote npm na raiz do projeto quando uma tag `v*` é enviada. Use um repositório npm no registry com `REGISTRY_EXPERIMENTAL_NPM=true` e sem revisão obrigatória para publicação direta. Em um repositório com revisão, o upload fica pendente e o `npm publish` não reporta sucesso antes da aprovação.
 
-- **GitHub Actions, sem segredo:** ligue `REGISTRY_TRUSTED_PUBLISHING_GITHUB=true` (com `..._ALLOWED_NETWORKS` e `..._DNS_SERVER` para alcançar `token.actions.githubusercontent.com`) e registre `POST .../repositories/{r}/trusted-publishers` com `service_account_id`, `repository` (`dono/repo`), `ref` (`refs/heads/main` ou `refs/tags/v*`) e, se quiser, `environment`. No workflow, com `permissions: id-token: write`:
+**Preparação no registry.** Use uma conta de serviço por pipeline. Nas rotas abaixo, `w` e `r` são os UUIDs do workspace e do repositório **no registry**, e `u` é o `user_id` da conta de serviço. Faça as alterações com sessão de owner/administrador do workspace, CSRF e MFA recente.
 
-  ```sh
-  ID_TOKEN=$(curl -sH "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://registry.example.com" | jq -r .value)
-  curl -s https://registry.example.com/api/v1/trusted-publishing/github/exchange \
-    -H 'Content-Type: application/json' \
-    -d "{\"token\":\"$ID_TOKEN\",\"workspace_id\":\"$WS\",\"repository_id\":\"$REPO\"}"
-  ```
+1. `POST /api/v1/workspaces/{w}/service-accounts` com `{"description":"Publicação npm por CI"}`. Use o `user_id` retornado.
+2. `PUT /api/v1/workspaces/{w}/repositories/{r}/grants/{u}/publisher` e `PUT /api/v1/workspaces/{w}/repositories/{r}/npm/tag-managers/{u}`, sem corpo. `npm publish` também define uma dist-tag (por padrão, `latest`), daí o segundo grant. Para só publicar, não conceda `reader`.
 
-  A resposta traz `write.bearer` (e `read.bearer` se a conta tiver leitura), válidos por 15 minutos.
-- **Outros CIs:** um manager emite tokens estáticos da conta em `POST .../service-accounts/{id}/tokens` (até 30 dias) e guarda como segredo do CI.
+**Configuração comum no forge.** Defina `REGISTRY_ORIGIN` (origem canônica HTTPS, sem caminho ou barra final), `REGISTRY_WORKSPACE_ID` e `REGISTRY_REPOSITORY_ID` como variáveis do repositório. Copie [o script de publicação](../examples/ci/private-registry-publish.mjs) para `.ci/private-registry-publish.mjs` no projeto. O checkout e a publicação usam apenas ferramentas do runner: Bash, Git, `base64` (GNU), Node.js 22+ e npm. O pacote precisa estar pronto para publicar: o script não instala dependências, não executa build, nem roda scripts de ciclo de vida do npm. Restrinja quem pode criar as tags de release e alterar o workflow, o script ou o pacote que elas apontam.
+
+- **GitHub Actions — OIDC.** Copie [o workflow](../examples/ci/github-npm-oidc.yml) para `.github/workflows/registry-npm.yml` no projeto. Habilite `REGISTRY_TRUSTED_PUBLISHING_GITHUB=true` no registry e configure `REGISTRY_TRUSTED_PUBLISHING_GITHUB_ALLOWED_NETWORKS` e `REGISTRY_TRUSTED_PUBLISHING_GITHUB_DNS_SERVER` para a descoberta e o JWKS de `token.actions.githubusercontent.com`. Crie o environment `registry-release` no GitHub e limite-o às tags de release. Registre `POST /api/v1/workspaces/{w}/repositories/{r}/trusted-publishers` com `{"service_account_id":"<u>","repository":"<dono>/<projeto-no-github>","ref":"refs/tags/v*","environment":"registry-release"}`. Mantenha o filtro de tags e o nome do environment alinhados entre a regra do registry e o workflow. Com `id-token: write`, o script pede um JWT com audiência igual à origem do registry, troca-o via `POST /api/v1/trusted-publishing/github/exchange` e usa `write.bearer` por até 15 minutos. O registry vincula o ID numérico do repositório no GitHub no primeiro uso. Nenhum segredo do registry precisa ser cadastrado no GitHub. A emissão pelo GitHub real não foi testada.
+- **Gitea Actions — token restrito.** Copie [o workflow](../examples/ci/gitea-npm-token.yml) para `.gitea/workflows/registry-npm.yml` no projeto. Habilite Actions no repositório e disponibilize um runner Linux confiável com o label `registry-publisher` (por exemplo, `registry-publisher:host` no `act_runner` instalado em um host dedicado), com as ferramentas acima e acesso HTTPS ao Gitea e ao registry. Emita `POST /api/v1/workspaces/{w}/service-accounts/{u}/tokens` com `{"repository_id":"<r>","kind":"npm-write","ttl_seconds":604800}` (exemplo: 7 dias; máximo de 30 dias). Salve o `bearer` exibido na emissão no secret **do repositório** `REGISTRY_NPM_WRITE_TOKEN`. O `github.token` do job é usado apenas para buscar o código no Gitea. Para rotacionar, emita o substituto, atualize o secret e revogue o antigo com `DELETE /api/v1/workspaces/{w}/service-accounts/{u}/tokens/npm-write/{token_id}`. Revogar `publisher` ou desativar a conta também impede a publicação.
+
+O script mantém as credenciais em memória durante a troca e passa o token npm pelo ambiente somente para o cliente. O npm usa uma configuração temporária com referência à variável, limitada ao host e ao caminho do repositório. Não habilite rastreamento de shell nos passos de checkout ou publicação.
+
+**Validação local:** `GOMAXPROCS=2 go test -p=1 -tags=integration ./internal/server -run '^TestCINPMExamples$' -count=1`. O teste executa os passos de publicação dos dois YAMLs com npm, registry HTTPS/SQLite e credenciais sintéticas. Também cobre a recusa de reuso do JWT e de publicação com token estático em outro repositório. O teste não executa os passos de checkout nem dispara os workflows nos forges.
+
+Para exercitar também o disparo e o checkout no Gitea, rode `bash scripts/test-gitea-npm-local.sh /caminho/gitea /caminho/act_runner /caminho/node-prefix`. Com Gitea 1.27.3 e act_runner 0.2.13, o push da branch não disparou o job; a tag `v1.0.0` publicou uma versão (HTTP 201). A tag `v1.0.1` tentou publicar em outro repositório com o mesmo token e recebeu HTTP 401, sem gravar a versão.
 
 Detalhes no [ADR 0049](adr/0049-service-accounts-and-trusted-publishing.md).
 
@@ -251,11 +279,11 @@ Owners e administradores do workspace gerenciam o repositório pela API (CSRF e 
 Itens obrigatórios da v1 que **não** estão feitos e afetam o uso:
 
 - **Backup:** não inclui chave mestra, segredos nem configuração; agendamento, alerta e o host do verificador são do operador. As peças internas antigas de recovery isolado (`RECOVERY_INCOMPLETE`) continuam existindo, mas o caminho de operador é `backup`/`restore-backup`.
-- **OCI:** sem mount e referrers; objetos armazenados só são apagados pela coleta offline; Docker/containerd não comprovados; blob limitado a 1 GiB.
+- **OCI:** o ORAS confirmou mount entre repositórios do mesmo workspace e descoberta de referrers publicados. O Docker rootless fez push e pull de uma imagem de uma camada. Um containerd independente verificou o manifest e a configuração via `ctr content fetch`, sem desempacotar ou executar a imagem. A remoção física continua offline; cada blob é limitado a 1 GiB.
 - **Storage S3:** sem qualificação em provedor real e sem multipart; migração e coleta de órfãos só offline.
-- **Muira:** login real não validado; sem logout federado; callback responde JSON (não há UI).
+- **Muira:** login real não validado; sem logout federado. Ao concluir o login pelo navegador, o callback retorna à interface web; clientes que solicitam JSON recebem a resposta da API.
 - **Interface web parcial** (as tarefas comuns); **sem SCIM contínuo;** e-mail testado com Mailpit e servidores falsos, nenhum envio real por Sabiá, Resend ou MillionSend; trusted publishing só para GitHub Actions. Passkeys testadas no Chromium com autenticador virtual, não em Safari, Firefox ou chave física.
-- **Hex** e os demais requisitos do plano (egress global negado, verificador externo de backup, matriz de plataformas, benchmarks).
+- **Hex:** publicação pela API do registry; `mix hex.publish` e distribuição de documentação não estão disponíveis. Veja os [clientes e limites exercitados](hex.md).
 - Uma instância ativa; nada aqui foi testado com várias.
 - **arm64:** validado só por emulação QEMU ([ADR 0053](adr/0053-arm64-validation.md)); a replicação do SQLite não roda em arm64, use os backups.
 

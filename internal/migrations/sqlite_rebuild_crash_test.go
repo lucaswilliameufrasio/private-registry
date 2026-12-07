@@ -43,7 +43,7 @@ func exerciseSQLiteRebuildProcessCrash(t *testing.T, version int) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := migrationFS(t, "sql/sqlite/000001_installation.sql", string(first)).(fstest.MapFS)
+	old := preHexMigrationFS(t, "sql/sqlite/000001_installation.sql", string(first)).(fstest.MapFS)
 	if version == 18 {
 		for _, engine := range []string{"sqlite", "postgres"} {
 			for _, name := range []string{"000018_cargo_repository_format.sql", "000019_cargo_catalog.sql", "000020_cargo_write_tokens.sql", "000021_cargo_reservations.sql", "000022_cargo_receipts.sql", "000023_cargo_review.sql", "000024_cargo_publications.sql"} {
@@ -186,7 +186,7 @@ func exerciseSQLiteRebuildProcessCrash(t *testing.T, version int) {
 		}
 	}
 	report, err := Migrate(ctx, db, cfg)
-	if err != nil || report.CurrentVersion != 47 {
+	if err != nil || report.CurrentVersion < 48 || report.CurrentVersion != report.TargetVersion {
 		t.Fatalf("migration did not resume after synthetic crash: %+v err=%v", report, err)
 	}
 	if err := VerifyCurrent(ctx, db, cfg.DatabaseDriver, report.InstallationID); err != nil {

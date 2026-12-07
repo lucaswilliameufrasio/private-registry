@@ -637,18 +637,20 @@ func lockActiveUser(ctx context.Context, tx *sql.Tx, driver config.DatabaseDrive
 		if err != nil {
 			return ErrSessionStorage
 		}
-		return nil
+	} else {
+		if _, err := tx.ExecContext(ctx,
+			"UPDATE registry_users SET updated_at = updated_at WHERE user_id = ? AND status = 'active'", userID); err != nil {
+			return ErrSessionStorage
+		}
 	}
-	result, err := tx.ExecContext(ctx,
-		"UPDATE registry_users SET updated_at = updated_at WHERE user_id = ? AND status = 'active'", userID)
-	if err != nil {
+	// Check the deadline after taking the user lock, which may have been held
+	// long enough for a SCIM grace period or exception to expire.
+	var authorized bool
+	query := "SELECT EXISTS (SELECT 1 FROM registry_authorized_users WHERE user_id = " + bind(driver, 1) + ")"
+	if err := tx.QueryRowContext(ctx, query, userID).Scan(&authorized); err != nil {
 		return ErrSessionStorage
 	}
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return ErrSessionStorage
-	}
-	if rowsAffected != 1 {
+	if !authorized {
 		return ErrUserUnavailable
 	}
 	return nil

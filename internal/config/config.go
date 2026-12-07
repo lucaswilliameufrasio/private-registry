@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"filippo.io/age"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -39,11 +40,13 @@ type Config struct {
 	MaxUploadBytes          int64
 	MaxConcurrentUploads    int
 	ExperimentalPub         bool
+	HexEnabled              bool
 	ExperimentalCargo       bool
 	ExperimentalNPM         bool
 	ExperimentalOCI         bool
 	Storage                 StorageConfig
 	Muira                   MuiraConfig
+	Authentik               AuthentikConfig
 	Replication             ReplicationConfig
 	Backup                  BackupConfig
 	TrustedPublishing       TrustedPublishingConfig
@@ -298,6 +301,16 @@ func LoadFrom(lookup LookupEnv) (Config, error) {
 		return Config{}, errors.New("maximum concurrent uploads must be between 1 and 128")
 	}
 	pubEnabled := false
+	hexEnabled := false
+	if raw, ok := lookup("REGISTRY_HEX_ENABLED"); ok {
+		switch raw {
+		case "true":
+			hexEnabled = true
+		case "false":
+		default:
+			return Config{}, errors.New("REGISTRY_HEX_ENABLED must be true or false")
+		}
+	}
 	if raw, ok := lookup("REGISTRY_EXPERIMENTAL_PUB"); ok {
 		switch raw {
 		case "true":
@@ -345,6 +358,10 @@ func LoadFrom(lookup LookupEnv) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	authentikConfig, err := loadAuthentik(lookup)
+	if err != nil {
+		return Config{}, err
+	}
 	replicationConfig, err := loadReplication(lookup, driver)
 	if err != nil {
 		return Config{}, err
@@ -378,11 +395,13 @@ func LoadFrom(lookup LookupEnv) (Config, error) {
 		MaxUploadBytes:          maxUploadBytes,
 		MaxConcurrentUploads:    maxConcurrentUploads,
 		ExperimentalPub:         pubEnabled,
+		HexEnabled:              hexEnabled,
 		ExperimentalCargo:       cargoEnabled,
 		ExperimentalNPM:         npmEnabled,
 		ExperimentalOCI:         ociEnabled,
 		Storage:                 storageConfig,
 		Muira:                   muiraConfig,
+		Authentik:               authentikConfig,
 		Replication:             replicationConfig,
 		Backup:                  backupConfig,
 		TrustedPublishing:       trustedConfig,
@@ -575,6 +594,15 @@ func loadTrustedPublishing(lookup LookupEnv) (TrustedPublishingConfig, error) {
 	return TrustedPublishingConfig{Enabled: true, Issuer: issuer, AllowedNetworks: networks, DNSServer: dns, CAFile: caFile}, nil
 }
 
+// validateBackupRecipient requires a hybrid post-quantum age recipient. The
+// bech32 encoding is ~2 KB, so a fixed-length heuristic would reject it.
+func validateBackupRecipient(value string) error {
+	if _, err := age.ParseHybridRecipient(value); err != nil {
+		return errors.New("REGISTRY_BACKUP_AGE_RECIPIENT must be a post-quantum age1pq1 public key (age-keygen -pq)")
+	}
+	return nil
+}
+
 func loadBackup(lookup LookupEnv) (BackupConfig, error) {
 	keys := []string{"REGISTRY_BACKUP_AGE_RECIPIENT", "REGISTRY_BACKUP_RETAIN", "REGISTRY_BACKUP_PG_DUMP", "REGISTRY_BACKUP_PG_RESTORE"}
 	present := false
@@ -594,8 +622,8 @@ func loadBackup(lookup LookupEnv) (BackupConfig, error) {
 	if err != nil {
 		return BackupConfig{}, err
 	}
-	if !strings.HasPrefix(recipient, "age1") || len(recipient) > 128 {
-		return BackupConfig{}, errors.New("REGISTRY_BACKUP_AGE_RECIPIENT must be an age X25519 public key")
+	if err := validateBackupRecipient(recipient); err != nil {
+		return BackupConfig{}, err
 	}
 	retainValue, err := value(lookup, "REGISTRY_BACKUP_RETAIN", "7")
 	if err != nil {
@@ -902,6 +930,10 @@ func validateListenAddress(address string) error {
 	host, portValue, err := net.SplitHostPort(address)
 	if err != nil || host == "" {
 		return errors.New("listen address must include an explicit host and port")
+	}
+	// Allow local callers to discover a kernel-assigned port in the startup log.
+	if portValue == "0" && net.ParseIP(host).IsLoopback() {
+		return nil
 	}
 	port, err := strconv.Atoi(portValue)
 	if err != nil || port < 1 || port > 65535 {

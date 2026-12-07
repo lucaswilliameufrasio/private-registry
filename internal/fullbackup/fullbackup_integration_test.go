@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -23,6 +25,7 @@ import (
 	"private-registry/internal/fullbackup"
 	"private-registry/internal/migrations"
 	"private-registry/internal/oci"
+	"private-registry/internal/postgreslock"
 	"private-registry/internal/repositories"
 	"private-registry/internal/spikes/remotebackup"
 	spikesinfra "private-registry/internal/spikes/testinfra"
@@ -30,6 +33,23 @@ import (
 	"private-registry/internal/testinfra"
 	"private-registry/internal/workspaces"
 )
+
+type pausedSource struct {
+	storage.Driver
+	started chan struct{}
+}
+
+type backupHTTPClient func(*http.Request) (*http.Response, error)
+
+func (f backupHTTPClient) Do(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func (s pausedSource) Open(ctx context.Context, _ storage.ObjectKey) (io.ReadCloser, storage.ObjectInfo, error) {
+	close(s.started)
+	<-ctx.Done()
+	return nil, storage.ObjectInfo{}, ctx.Err()
+}
 
 func startBucket(t *testing.T, ctx context.Context) (fullbackup.Bucket, *s3.Client) {
 	t.Helper()
@@ -166,6 +186,43 @@ func TestSQLiteBackupVerifyRestore(t *testing.T) {
 	}
 	workspace, contents := seed(t, ctx, db, config.SQLite, store, filepath.Join(dataDir, "oci-staging"))
 	options := fullbackup.Options{DB: db, Driver: config.SQLite, Store: store, Bucket: bucket, Recipient: identity.Recipient(), Staging: filepath.Join(dataDir, "backup-staging"), Retain: 2}
+	// Simulate separate hosts with independent clients and staging directories.
+	// Even a different prefix must contend on the same physical bucket.
+	paused := pausedSource{Driver: store, started: make(chan struct{})}
+	interrupted, cancelBackup := context.WithCancel(ctx)
+	defer cancelBackup()
+	interruptedOptions := options
+	interruptedOptions.Store = paused
+	finished := make(chan error, 1)
+	go func() {
+		_, err := fullbackup.Run(interrupted, interruptedOptions)
+		finished <- err
+	}()
+	select {
+	case <-paused.started:
+	case err := <-finished:
+		t.Fatalf("first writer never reached source: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	contender := options
+	contender.Bucket.Client = s3.New(client.Options())
+	contender.Bucket.Prefix = "other-prefix"
+	contender.Staging = filepath.Join(privateDir(t, "other-host"), "staging")
+	if _, err := fullbackup.Run(ctx, contender); !errors.Is(err, fullbackup.ErrBucketLocked) {
+		t.Fatalf("parallel backup did not contend on the bucket: %v", err)
+	}
+	cancelBackup()
+	if err := <-finished; !errors.Is(err, context.Canceled) {
+		t.Fatalf("interrupted backup did not return cancellation: %v", err)
+	}
+	if ids, err := fullbackup.ListBackups(ctx, bucket); err != nil || len(ids) != 0 {
+		t.Fatalf("interrupted backup published a manifest: %v %v", ids, err)
+	}
+	if entries, err := os.ReadDir(options.Staging); err != nil || len(entries) != 0 {
+		t.Fatalf("interrupted backup left staging files: %v %v", entries, err)
+	}
+	options.Now = time.Now().Add(-48 * time.Hour)
 	first, err := fullbackup.Run(ctx, options)
 	if err != nil || first.Objects != 2 || first.ObjectsUploaded != 2 {
 		t.Fatalf("first backup: %+v %v", first, err)
@@ -251,16 +308,74 @@ func TestSQLiteBackupVerifyRestore(t *testing.T) {
 		}
 	}
 
-	// Retention keeps the newest two complete backups and the objects they
-	// list; a third backup removes the first.
+	// If payload deletion fails, the old backup must already be invisible.
+	// A later retention pass can sweep the now-incomplete payload.
+	orphanKey := bucket.Prefix + "/objects/" + workspace + "/" + digest([]byte("unused")) + ".age"
+	unrelatedKey := bucket.Prefix + "/objects/" + workspace + "/notes.txt"
+	for _, key := range []string{orphanKey, unrelatedKey} {
+		if _, err := client.PutObject(ctx, &s3.PutObjectInput{
+			Bucket: aws.String(bucket.Name), Key: aws.String(key), Body: strings.NewReader("test"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	options.Now = time.Now().Add(2 * time.Second)
-	third, err := fullbackup.Run(ctx, options)
-	if err != nil || len(third.Removed) != 1 || third.Removed[0] != first.ID {
-		t.Fatalf("retention: %+v %v", third, err)
+	failingOptions := options
+	clientOptions := client.Options()
+	baseHTTPClient := clientOptions.HTTPClient
+	clientOptions.HTTPClient = backupHTTPClient(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/"+first.ID+"/database.age") {
+			return &http.Response{
+				StatusCode: http.StatusForbidden, Header: make(http.Header),
+				Body: io.NopCloser(strings.NewReader(`<Error><Code>AccessDenied</Code></Error>`)),
+			}, nil
+		}
+		return baseHTTPClient.Do(r)
+	})
+	failingOptions.Bucket.Client = s3.New(clientOptions)
+	third, err := fullbackup.Run(ctx, failingOptions)
+	if err == nil || len(third.Removed) != 1 || third.Removed[0] != first.ID {
+		t.Fatalf("interrupted retention: %+v %v", third, err)
 	}
 	ids, err := fullbackup.ListBackups(ctx, bucket)
 	if err != nil || len(ids) != 2 || ids[0] != third.ID || ids[1] != second.ID {
 		t.Fatalf("backups after retention: %v %v", ids, err)
+	}
+	for _, id := range ids {
+		if _, err := fullbackup.Verify(ctx, bucket, identity, id, verifyStaging, ""); err != nil {
+			t.Fatalf("retained backup was damaged: %v", err)
+		}
+	}
+	options.Now = time.Now().Add(3 * time.Second)
+	fourth, err := fullbackup.Run(ctx, options)
+	if err != nil || len(fourth.Removed) != 2 {
+		t.Fatalf("retention recovery: %+v %v", fourth, err)
+	}
+	oldDump := bucket.Prefix + "/backups/" + first.ID + "/database.age"
+	for _, key := range []string{oldDump, orphanKey} {
+		listed, err := client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: aws.String(bucket.Name), Prefix: aws.String(key)})
+		if err != nil || len(listed.Contents) != 0 {
+			t.Fatalf("retention recovery did not remove %s: %v", key, err)
+		}
+	}
+	if _, err := client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(bucket.Name), Key: aws.String(unrelatedKey)}); err != nil {
+		t.Fatalf("retention deleted a key outside the backup object layout: %v", err)
+	}
+
+	// Simulate a writer with a lagging clock: the returned backup must still
+	// be restorable even though a previously published ID sorts ahead of it.
+	options.Now = options.Now.Add(-time.Hour)
+	options.Retain = 1
+	lagging, err := fullbackup.Run(ctx, options)
+	if err != nil {
+		t.Fatalf("backup from lagging writer: %v", err)
+	}
+	ids, err = fullbackup.ListBackups(ctx, bucket)
+	if err != nil || len(ids) != 1 || ids[0] != lagging.ID {
+		t.Fatalf("retention removed the newly published backup: ids=%v report=%+v err=%v", ids, lagging, err)
+	}
+	if _, err := fullbackup.Verify(ctx, bucket, identity, lagging.ID, verifyStaging, ""); err != nil {
+		t.Fatalf("newly published backup did not verify: %v", err)
 	}
 
 	// A tampered object is caught by verification.
@@ -308,9 +423,25 @@ func TestPostgresBackupVerifyRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	workspace, contents := seed(t, ctx, source, config.Postgres, store, filepath.Join(dataDir, "oci-staging"))
+	instance, err := postgreslock.Acquire(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := instance.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	runID, err := instance.BeginObjectRun(ctx, "serve")
+	if err != nil {
+		t.Fatal(err)
+	}
 	report, err := fullbackup.Run(ctx, fullbackup.Options{DB: source, Driver: config.Postgres, DSN: sourceDSN, Store: store, Bucket: bucket, Recipient: identity.Recipient(), Staging: filepath.Join(dataDir, "backup-staging"), Retain: 3})
 	if err != nil || report.Objects != 2 {
 		t.Fatalf("PostgreSQL backup: %+v %v", report, err)
+	}
+	if err := instance.CompleteObjectRun(ctx, runID); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := fullbackup.Verify(ctx, bucket, identity, "", privateDir(t, "verify"), ""); err != nil {
 		t.Fatalf("PostgreSQL verify: %v", err)
@@ -333,6 +464,10 @@ func TestPostgresBackupVerifyRestore(t *testing.T) {
 	}
 	if err := migrations.VerifyCurrent(ctx, target, config.Postgres, targetID); err != nil {
 		t.Fatalf("restored schema does not verify: %v", err)
+	}
+	var objectRuns int
+	if err := target.QueryRowContext(ctx, `SELECT COUNT(*) FROM registry_object_operation_runs`).Scan(&objectRuns); err != nil || objectRuns != 0 {
+		t.Fatalf("restored operational reservations: count=%d err=%v", objectRuns, err)
 	}
 	for _, content := range contents {
 		reader, _, err := targetStore.Open(ctx, storage.ObjectKey{WorkspaceID: workspace, SHA256: digest(content)})

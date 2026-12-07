@@ -1,7 +1,6 @@
 package fullbackup
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -9,10 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	"filippo.io/age"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"private-registry/internal/config"
 	"private-registry/internal/storage"
 )
@@ -46,31 +49,13 @@ func Verify(ctx context.Context, bucket Bucket, identity age.Identity, id, stagi
 			return VerifyReport{}, errors.New("backed-up database could not be opened")
 		}
 		defer db.Close()
-		for _, check := range []string{"PRAGMA integrity_check", "PRAGMA foreign_key_check"} {
-			rows, err := db.QueryContext(ctx, check)
-			if err != nil {
-				return VerifyReport{}, fmt.Errorf("%s could not run on the backup", check)
-			}
-			problems := 0
-			for rows.Next() {
-				var first any
-				columns, _ := rows.Columns()
-				values := make([]any, len(columns))
-				for index := range values {
-					values[index] = &first
-				}
-				_ = rows.Scan(values...)
-				if check == "PRAGMA integrity_check" {
-					if text, ok := first.(string); ok && text == "ok" {
-						continue
-					}
-				}
-				problems++
-			}
-			_ = rows.Close()
-			if problems > 0 {
-				return VerifyReport{}, fmt.Errorf("backed-up database failed %s", check)
-			}
+		var integrity string
+		if err := db.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&integrity); err != nil || integrity != "ok" {
+			return VerifyReport{}, errors.New("backed-up database failed integrity_check")
+		}
+		var invalidReferences bool
+		if err := db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM pragma_foreign_key_check)").Scan(&invalidReferences); err != nil || invalidReferences {
+			return VerifyReport{}, errors.New("backed-up database failed foreign_key_check")
 		}
 		installation, referenced, err := readInstallation(ctx, db, config.SQLite)
 		if err != nil {
@@ -173,17 +158,33 @@ func fetchDatabase(ctx context.Context, bucket Bucket, identity age.Identity, id
 }
 
 func verifyObject(ctx context.Context, bucket Bucket, identity age.Identity, key storage.ObjectKey, size int64, destination io.Writer) error {
-	var encrypted bytes.Buffer
-	if err := bucket.get(ctx, bucket.key("objects", key.WorkspaceID, key.SHA256+".age"), size+size/8+4096, &encrypted); err != nil {
+	// Preserve the ciphertext limit, reserving one extra byte to detect
+	// oversized responses even when S3 does not provide a Content-Length.
+	if size < 0 || size > math.MaxInt64-size/8-4097 {
+		return fmt.Errorf("backup object %s/%s has an invalid size", key.WorkspaceID, key.SHA256)
+	}
+	output, err := bucket.Client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String(bucket.Name),
+		Key:    aws.String(bucket.key("objects", key.WorkspaceID, key.SHA256+".age")),
+	})
+	if err != nil {
 		return fmt.Errorf("backup object %s/%s could not be downloaded: %w", key.WorkspaceID, key.SHA256, err)
 	}
-	reader, err := age.Decrypt(&encrypted, identity)
+	defer output.Body.Close()
+	encrypted := &io.LimitedReader{R: output.Body, N: size + size/8 + 4097}
+	reader, err := age.Decrypt(encrypted, identity)
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return fmt.Errorf("backup object %s/%s could not be decrypted", key.WorkspaceID, key.SHA256)
 	}
 	hash := sha256.New()
 	written, err := io.Copy(io.MultiWriter(destination, hash), io.LimitReader(reader, size+1))
-	if err != nil || written != size || hex.EncodeToString(hash.Sum(nil)) != key.SHA256 {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil || encrypted.N == 0 || written != size || hex.EncodeToString(hash.Sum(nil)) != key.SHA256 {
 		return fmt.Errorf("backup object %s/%s failed verification", key.WorkspaceID, key.SHA256)
 	}
 	return nil
@@ -244,13 +245,8 @@ func Restore(ctx context.Context, options RestoreOptions) (RestoreReport, error)
 	report := RestoreReport{ID: manifest.ID}
 	for _, object := range manifest.Objects {
 		key, _ := storage.NewObjectKey(object.WorkspaceID, object.SHA256)
-		var plaintext bytes.Buffer
-		if err := verifyObject(ctx, options.Bucket, options.Identity, key, object.Size, &plaintext); err != nil {
+		if err := restoreObject(ctx, options, key, object.Size); err != nil {
 			return report, err
-		}
-		written, err := options.Store.Put(ctx, key.WorkspaceID, &plaintext, object.Size)
-		if err != nil || written.Key != key {
-			return report, fmt.Errorf("object %s/%s could not be restored: %w", key.WorkspaceID, key.SHA256, err)
 		}
 		report.ObjectsRestored++
 	}
@@ -291,6 +287,39 @@ func Restore(ctx context.Context, options RestoreOptions) (RestoreReport, error)
 		}
 	}
 	return report, nil
+}
+
+func restoreObject(ctx context.Context, options RestoreOptions, key storage.ObjectKey, size int64) error {
+	// The destination store must only receive authenticated bytes matching the
+	// manifest. Stage one object at a time in the private restore directory.
+	plaintext, err := os.CreateTemp(options.Staging, "object-*.plain")
+	if err != nil {
+		return fmt.Errorf("object %s/%s could not be staged", key.WorkspaceID, key.SHA256)
+	}
+	defer os.Remove(plaintext.Name())
+	defer plaintext.Close()
+	if runtime.GOOS != "windows" {
+		// Keep only the open descriptor, so a crash cannot leave the
+		// decrypted object or its storage allocation in the staging directory.
+		if err := os.Remove(plaintext.Name()); err != nil {
+			return fmt.Errorf("staged object %s/%s could not be unlinked", key.WorkspaceID, key.SHA256)
+		}
+	}
+
+	if err := verifyObject(ctx, options.Bucket, options.Identity, key, size, plaintext); err != nil {
+		return err
+	}
+	if _, err := plaintext.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("staged object %s/%s could not be rewound", key.WorkspaceID, key.SHA256)
+	}
+	written, err := options.Store.Put(ctx, key.WorkspaceID, plaintext, size)
+	if err != nil {
+		return fmt.Errorf("object %s/%s could not be restored: %w", key.WorkspaceID, key.SHA256, err)
+	}
+	if written.Key != key {
+		return fmt.Errorf("restored object %s/%s has an unexpected key", key.WorkspaceID, key.SHA256)
+	}
+	return nil
 }
 
 func copyFile(source, destination string) error {

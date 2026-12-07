@@ -25,6 +25,31 @@ import (
 	"private-registry/internal/workspaces"
 )
 
+// The visitor deliberately ignores cancellation to prove Collect enforces it
+// even when a storage driver has already buffered the next listing page.
+type cancelingCollectionStore struct {
+	storage.Driver
+	objects []storage.ListedObject
+	cancel  context.CancelFunc
+	deletes int
+}
+
+func (s *cancelingCollectionStore) Walk(_ context.Context, visit func(storage.ListedObject) error) error {
+	for _, object := range s.objects {
+		if err := visit(object); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *cancelingCollectionStore) Delete(ctx context.Context, key storage.ObjectKey) error {
+	s.deletes++
+	err := s.Driver.Delete(ctx, key)
+	s.cancel()
+	return err
+}
+
 func digestOf(content []byte) string {
 	sum := sha256.Sum256(content)
 	return hex.EncodeToString(sum[:])
@@ -38,6 +63,23 @@ func TestSQLiteObjectCollection(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := config.Config{DataDir: dataDir, DatabaseDriver: config.SQLite, DatabaseDSN: filepath.Join(dataDir, "registry.sqlite"), DatabaseMaxOpenConns: 4}
+	if runtime.GOOS == "linux" {
+		if err := objectmaint.WithSourceLock(ctx, cfg, false, func(ctx context.Context) error {
+			err := objectmaint.WithSourceLock(ctx, cfg, true, func(context.Context) error {
+				t.Error("offline collection entered while a backup held the local source lock")
+				return nil
+			})
+			if !errors.Is(err, objectmaint.ErrSourceBusy) {
+				t.Fatalf("exclusive SQLite source lock: %v", err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := objectmaint.WithSourceLock(ctx, cfg, true, func(context.Context) error { return nil }); err != nil {
+			t.Fatalf("could not reacquire SQLite source lock: %v", err)
+		}
+	}
 	db, err := database.Open(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -139,6 +181,23 @@ func ExerciseObjectCollection(t *testing.T, ctx context.Context, db *sql.DB, dri
 	}
 	if err := open(orphan); err != nil {
 		t.Fatalf("dry run deleted an object: %v", err)
+	}
+	firstOrphan := put([]byte("first deletion before the interruption"), 48*time.Hour)
+	walkCtx, cancelWalk := context.WithCancel(ctx)
+	defer cancelWalk()
+	interruptStore := &cancelingCollectionStore{
+		Driver: store, cancel: cancelWalk,
+		objects: []storage.ListedObject{
+			{Key: firstOrphan, Modified: time.Now().Add(-48 * time.Hour)},
+			{Key: orphan, Modified: time.Now().Add(-48 * time.Hour)},
+		},
+	}
+	report, err = objectmaint.Collect(walkCtx, db, driver, interruptStore, time.Now(), 24*time.Hour, true)
+	if !errors.Is(err, context.Canceled) || report.Deleted != 1 || interruptStore.deletes != 1 {
+		t.Fatalf("interrupted collection: %+v, calls=%d, %v", report, interruptStore.deletes, err)
+	}
+	if err := open(orphan); err != nil {
+		t.Fatalf("collector deleted after interruption: %v", err)
 	}
 	report, err = objectmaint.Collect(ctx, db, driver, store, time.Now(), 24*time.Hour, true)
 	if err != nil || report.Deleted != 1 || report.DeletedBytes != int64(len("orphaned after a failed commit")) {

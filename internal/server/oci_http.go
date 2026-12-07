@@ -50,12 +50,6 @@ func parseOCIPath(path string) (ociRoute, bool) {
 		return ociRoute{}, false
 	}
 	route := ociRoute{workspace: segments[0], repository: segments[1]}
-	for _, id := range []string{route.workspace, route.repository} {
-		parsed, err := uuid.Parse(id)
-		if err != nil || parsed == uuid.Nil || parsed.String() != id {
-			return ociRoute{}, false
-		}
-	}
 	rest := segments[2:]
 	count := len(rest)
 	var image []string
@@ -77,10 +71,20 @@ func parseOCIPath(path string) (ociRoute, bool) {
 		return ociRoute{}, false
 	}
 	route.image = strings.Join(image, "/")
-	if !oci.ValidImageName(route.image) || (route.kind != "tags" && route.kind != "uploads" && route.reference == "") {
+	if !validOCIName(route) || (route.kind != "tags" && route.kind != "uploads" && route.reference == "") {
 		return ociRoute{}, false
 	}
 	return route, true
+}
+
+func validOCIName(route ociRoute) bool {
+	for _, id := range []string{route.workspace, route.repository} {
+		parsed, err := uuid.Parse(id)
+		if err != nil || parsed == uuid.Nil || parsed.String() != id {
+			return false
+		}
+	}
+	return oci.ValidImageName(route.image)
 }
 
 func ociError(response http.ResponseWriter, status int, code, message string) {
@@ -297,9 +301,7 @@ func (h *authHTTP) ociDispatch(response http.ResponseWriter, request *http.Reque
 	case route.kind == "tags" && request.Method == http.MethodGet:
 		h.ociTags(response, request, route)
 	case route.kind == "referrers" && request.Method == http.MethodGet:
-		// The referrers API is not implemented; clients fall back to the
-		// referrers tag schema when they receive 404.
-		ociError(response, http.StatusNotFound, "NAME_UNKNOWN", "referrers API is not supported")
+		h.ociReferrers(response, request, route)
 	default:
 		// Deleting blobs, manifests and tags is intentionally unsupported.
 		ociError(response, http.StatusMethodNotAllowed, "UNSUPPORTED", "operation is not supported")
@@ -334,14 +336,38 @@ func (h *authHTTP) ociBodyDeadline(response http.ResponseWriter, request *http.R
 
 func (h *authHTTP) ociStartUpload(response http.ResponseWriter, request *http.Request, route ociRoute, principal oci.Principal) {
 	query := request.URL.Query()
-	// Cross-repository mount is not offered: the client receives a normal
-	// upload session, as the distribution specification allows.
+	mount := query.Get("mount")
+	if mount != "" {
+		if !oci.ValidDigest(mount) {
+			writeOCIServiceError(response, oci.ErrDigestInvalid)
+			return
+		}
+		response.Header().Set("Cache-Control", "private, no-store")
+		response.Header().Set("Vary", "Authorization")
+		parts := strings.SplitN(query.Get("from"), "/", 3)
+		if len(parts) == 3 {
+			source := ociRoute{workspace: parts[0], repository: parts[1], image: parts[2]}
+			if source.workspace == route.workspace && validOCIName(source) {
+				ctx, cancel := context.WithTimeout(request.Context(), ociMetadataTimeout)
+				defer cancel()
+				mounted, err := h.oci.MountBlob(ctx, principal, route.workspace, route.repository, source.repository, mount)
+				if err != nil {
+					writeOCIServiceError(response, err)
+					return
+				}
+				if mounted {
+					ociBlobCreated(response, route, mount)
+					return
+				}
+			}
+		}
+	}
 	id, err := h.oci.StartUpload(principal, route.workspace, route.repository)
 	if err != nil {
 		writeOCIServiceError(response, err)
 		return
 	}
-	if digest := query.Get("digest"); digest != "" && query.Get("mount") == "" {
+	if digest := query.Get("digest"); digest != "" && mount == "" {
 		h.ociFinishUpload(response, request, route, principal, id)
 		return
 	}
@@ -388,6 +414,10 @@ func (h *authHTTP) ociFinishUpload(response http.ResponseWriter, request *http.R
 		writeOCIServiceError(response, err)
 		return
 	}
+	ociBlobCreated(response, route, digest)
+}
+
+func ociBlobCreated(response http.ResponseWriter, route ociRoute, digest string) {
 	response.Header().Set("Location", route.base()+"/blobs/"+digest)
 	response.Header().Set("Docker-Content-Digest", digest)
 	response.Header().Set("Content-Length", "0")
@@ -462,13 +492,16 @@ func (h *authHTTP) ociPutManifest(response http.ResponseWriter, request *http.Re
 		ociError(response, http.StatusRequestEntityTooLarge, "SIZE_INVALID", "manifest exceeds the size limit")
 		return
 	}
-	digest, err := h.oci.PutManifest(ctx, principal, route.workspace, route.repository, route.image, route.reference, contentType, body)
+	digest, subject, err := h.oci.PutManifestWithSubject(ctx, principal, route.workspace, route.repository, route.image, route.reference, contentType, body)
 	if err != nil {
 		writeOCIServiceError(response, err)
 		return
 	}
 	response.Header().Set("Location", route.base()+"/manifests/"+digest)
 	response.Header().Set("Docker-Content-Digest", digest)
+	if subject != "" {
+		response.Header().Set("OCI-Subject", subject)
+	}
 	response.Header().Set("Content-Length", "0")
 	response.WriteHeader(http.StatusCreated)
 }
@@ -523,6 +556,38 @@ func (h *authHTTP) ociTags(response http.ResponseWriter, request *http.Request, 
 	response.Header().Set("Content-Type", "application/json; charset=utf-8")
 	response.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(response).Encode(map[string]any{"name": route.ociName(), "tags": tags})
+}
+
+func (h *authHTTP) ociReferrers(response http.ResponseWriter, request *http.Request, route ociRoute) {
+	query := request.URL.Query()
+	const limit = 100
+	artifactType := query.Get("artifactType")
+	ctx, cancel := context.WithTimeout(request.Context(), ociMetadataTimeout)
+	defer cancel()
+	referrers, next, err := h.oci.ListReferrers(ctx, route.repository, route.reference, artifactType, query.Get("last"), limit)
+	if err != nil {
+		writeOCIServiceError(response, err)
+		return
+	}
+	if next != "" {
+		params := url.Values{"last": {next}}
+		if artifactType != "" {
+			params.Set("artifactType", artifactType)
+		}
+		response.Header().Set("Link", "<"+route.base()+"/referrers/"+route.reference+"?"+params.Encode()+`>; rel="next"`)
+	}
+	if artifactType != "" {
+		response.Header().Set("OCI-Filters-Applied", "artifactType")
+	}
+	response.Header().Set("Cache-Control", "private, no-store")
+	response.Header().Set("Vary", "Authorization")
+	response.Header().Set("X-Content-Type-Options", "nosniff")
+	response.Header().Set("Content-Type", oci.MediaTypeOCIIndex)
+	_ = json.NewEncoder(response).Encode(struct {
+		SchemaVersion int            `json:"schemaVersion"`
+		MediaType     string         `json:"mediaType"`
+		Manifests     []oci.Referrer `json:"manifests"`
+	}{SchemaVersion: 2, MediaType: oci.MediaTypeOCIIndex, Manifests: referrers})
 }
 
 func contextWithDeadline(request *http.Request, deadline time.Time) (context.Context, context.CancelFunc) {
