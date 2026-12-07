@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"filippo.io/age"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -593,6 +594,15 @@ func loadTrustedPublishing(lookup LookupEnv) (TrustedPublishingConfig, error) {
 	return TrustedPublishingConfig{Enabled: true, Issuer: issuer, AllowedNetworks: networks, DNSServer: dns, CAFile: caFile}, nil
 }
 
+// validateBackupRecipient requires a hybrid post-quantum age recipient. The
+// bech32 encoding is ~2 KB, so a fixed-length heuristic would reject it.
+func validateBackupRecipient(value string) error {
+	if _, err := age.ParseHybridRecipient(value); err != nil {
+		return errors.New("REGISTRY_BACKUP_AGE_RECIPIENT must be a post-quantum age1pq1 public key (age-keygen -pq)")
+	}
+	return nil
+}
+
 func loadBackup(lookup LookupEnv) (BackupConfig, error) {
 	keys := []string{"REGISTRY_BACKUP_AGE_RECIPIENT", "REGISTRY_BACKUP_RETAIN", "REGISTRY_BACKUP_PG_DUMP", "REGISTRY_BACKUP_PG_RESTORE"}
 	present := false
@@ -612,8 +622,8 @@ func loadBackup(lookup LookupEnv) (BackupConfig, error) {
 	if err != nil {
 		return BackupConfig{}, err
 	}
-	if !strings.HasPrefix(recipient, "age1") || len(recipient) > 128 {
-		return BackupConfig{}, errors.New("REGISTRY_BACKUP_AGE_RECIPIENT must be an age X25519 public key")
+	if err := validateBackupRecipient(recipient); err != nil {
+		return BackupConfig{}, err
 	}
 	retainValue, err := value(lookup, "REGISTRY_BACKUP_RETAIN", "7")
 	if err != nil {
