@@ -141,10 +141,10 @@ export REGISTRY_BACKUP_S3_ACCESS_KEY_ID_FILE=/etc/registry/backup-access-key-id
 export REGISTRY_BACKUP_S3_SECRET_ACCESS_KEY_FILE=/etc/registry/backup-secret-access-key
 export REGISTRY_BACKUP_S3_ALLOWED_NETWORKS=<CIDRs do endpoint>
 export REGISTRY_BACKUP_S3_DNS_SERVER=1.1.1.1:53
-export REGISTRY_BACKUP_AGE_RECIPIENT=age1...      # chave pública; a identidade fica fora do servidor
+export REGISTRY_BACKUP_AGE_RECIPIENT=age1pq1...   # chave pública pós-quântica; a identidade fica fora do servidor
 ```
 
-- Gere a chave com `age-keygen -o identity.txt` num lugar seguro; só a linha `age1...` vai para o servidor.
+- Gere a chave com `age-keygen -pq -o identity.txt` num lugar seguro; só a linha `age1pq1...` (≈2 KB) vai para o servidor. A identidade `AGE-SECRET-KEY-PQ-1...` continua curta e decifra também os backups antigos X25519.
 - Agende `registry backup` (por exemplo diário, por systemd timer). Ele roda com o servidor no ar, funciona com SQLite e PostgreSQL (com `pg_dump` do mesmo major) e mantém a cópia recém-publicada mais as outras mais recentes até o limite (`REGISTRY_BACKUP_RETAIN`, padrão 7).
 - Agende também `registry verify-backup --identity identity.txt`, de preferência em outro host: ele decifra e confere banco e todos os objetos.
 - Para reconstruir em outro host, siga o ensaio abaixo antes de liberar tráfego.

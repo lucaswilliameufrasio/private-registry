@@ -9,7 +9,7 @@ A replicação do ADR 0045 cobre só o banco SQLite, só o último estado e depe
 
 ## Decisão
 
-Três comandos, configurados por `REGISTRY_BACKUP_S3_*` (mesmas regras de destino S3), `REGISTRY_BACKUP_AGE_RECIPIENT` (chave pública age X25519) e `REGISTRY_BACKUP_RETAIN` (padrão 7):
+Três comandos, configurados por `REGISTRY_BACKUP_S3_*` (mesmas regras de destino S3), `REGISTRY_BACKUP_AGE_RECIPIENT` (chave pública age pós-quântica `age1pq1…`) e `REGISTRY_BACKUP_RETAIN` (padrão 7):
 
 - **`registry backup`** roda com o servidor no ar. SQLite: cópia pela Online Backup API. PostgreSQL: `pg_dump --format=custom` sobre um snapshot exportado (`pg_export_snapshot`), com a lista de objetos lida na mesma transação — o dump e os objetos copiados correspondem ao mesmo instante. As ferramentas precisam ter o mesmo major do servidor (conferido antes) e recebem a conexão por variáveis libpq, nunca na linha de comando. Envia ao bucket de backup cada objeto que o banco exige (publicados e uploads já verificados) e que o bucket ainda não tem, cifrado com age; depois o dump cifrado; por último `manifest.json` (ID, instalação, schema, SHA-256 e tamanho do dump, lista de objetos). Um backup sem manifest é incompleto. Aplica retenção: mantém os N mais recentes, remove incompletos com mais de um dia e objetos que nenhum manifest mantido lista.
 - **`registry verify-backup --identity FILE [--id ID]`** baixa e decifra (o age autentica cada bloco), confere digest e tamanho contra o manifest, roda `integrity_check` e `foreign_key_check` no SQLite (ou `pg_restore --list` no PostgreSQL), confere que o banco só referencia objetos presentes no backup e decifra e confere o SHA-256 de cada objeto. Não toca na instalação; pode rodar em outro host, só com o bucket e a identidade.

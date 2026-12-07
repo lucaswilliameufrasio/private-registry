@@ -914,9 +914,9 @@ func runBackupCommand(ctx context.Context, command string, args []string, logger
 
 	switch command {
 	case "backup":
-		recipient, err := age.ParseX25519Recipient(cfg.Backup.Recipient)
+		recipient, err := age.ParseHybridRecipient(cfg.Backup.Recipient)
 		if err != nil {
-			return errors.New("REGISTRY_BACKUP_AGE_RECIPIENT is not a valid age recipient")
+			return errors.New("REGISTRY_BACKUP_AGE_RECIPIENT is not a post-quantum age1pq1 recipient")
 		}
 		db, err := database.Open(runCtx, cfg)
 		if err != nil {
