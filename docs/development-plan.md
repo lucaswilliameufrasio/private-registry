@@ -71,7 +71,7 @@ A primeira instalação atende aos projetos do proprietário. O produto deve ser
 | Termo | Significado |
 | --- | --- |
 | Instalação | Instância self-hosted com banco, configuração e armazenamento próprios |
-| Workspace | Fronteira de colaboração e autorização; exemplo: pessoal ou TixNow; participar não concede leitura automática |
+| Workspace | Fronteira de colaboração e autorização; exemplo: pessoal ou equipe; participar não concede leitura automática |
 | Repositório | Coleção de um formato, dentro de um workspace; não é um repositório Git |
 | Pacote | Identidade lógica do pacote, crate, módulo ou coleção de assets |
 | Versão | Identificador aceito segundo as regras do formato |
@@ -397,7 +397,7 @@ Aceite: `cargo publish`, `cargo build`, crate com features e dependência privad
 ### 7.4 Node.js, TypeScript e SvelteKit — npm
 
 - Metadata/packuments, tarballs, versões, integridade, scopes e dist-tags.
-- Publicar e consumir pacotes como `@tixnow/ui`, `@tixnow/api-client` e `@tixnow/shared`.
+- Publicar e consumir pacotes como `@example/ui`, `@example/api-client` e `@example/shared`.
 - `.npmrc` por scope e credencial vinculada ao host/path correto.
 - Suportar token pré-configurado; login interativo apenas nos modos efetivamente implementados.
 - Permissões de publicação separadas de mover dist-tags e de remover versões.
