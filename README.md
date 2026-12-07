@@ -1,8 +1,32 @@
-# Private Registry
+# Puxiri
 
-Registry self-hosted para equipes pequenas, distribuído como um binário Go. Serve Cargo, npm, Pub (Dart/Flutter), OCI, módulos Go e artefatos genéricos. Oferece workspaces, permissões por repositório, contas de serviço, MFA e uma interface web. Usa SQLite ou PostgreSQL e armazena conteúdo em disco ou em storage compatível com S3.
+**Registry privado de pacotes e artefatos que roda na infraestrutura da sua equipe.**
+
+O Puxiri serve para publicar, encontrar e instalar bibliotecas internas, imagens de contêiner e arquivos de build num só lugar. Se hoje cada linguagem usa um registry diferente ou os builds circulam por links soltos, a equipe ganha um endereço para encontrar o artefato e instruções para configurar o cliente. Workspaces organizam os projetos, permissões por repositório definem quem pode ler ou publicar, e contas de serviço dão ao CI acesso próprio.
+
+Distribuído como um binário Go com interface web embutida, o Puxiri atende Cargo, npm, Pub (Dart/Flutter), OCI, módulos Go e artefatos genéricos, além de oferecer um [adaptador Hex opcional](docs/hex.md). Usa SQLite ou PostgreSQL para metadados e guarda o conteúdo em disco ou em storage compatível com S3.
 
 **Estado: experimental, antes da 1.0.** Use em piloto com pacotes reconstruíveis. A [matriz de produção](docs/production.md) distingue jornadas verificadas localmente, integrações não qualificadas e limitações operacionais.
+
+## Por que Puxiri?
+
+[Puxiri](https://michaelis.uol.com.br/palavra/BVPwy/puxiri/) é uma palavra de origem tupi e variante de [puxuri](https://dicionario.priberam.org/puxuri), nome de uma árvore amazônica. A semente inspira o nome: um pacote publicado uma vez pode servir de base para vários projetos da equipe.
+
+## A interface
+
+Cada repositório mostra as instruções para configurar o cliente, junto do formato e da visibilidade. No exemplo abaixo, a equipe pode copiar a configuração `.npmrc` diretamente da tela.
+
+![Repositório npm em tema claro, com instruções de instalação e botão para copiar a configuração](docs/screenshots/repositorio-claro.png)
+
+Na administração, políticas de visibilidade e cadastro ficam separadas de operações como recuperação de conta e monitoramento de e-mail.
+
+![Administração em tema escuro, com painéis de visibilidade, cadastro, e-mail e recuperação de conta](docs/screenshots/administracao-escuro.png)
+
+Mais capturas: [login em tema claro](docs/screenshots/login-claro.png) · [repositório em tema escuro](docs/screenshots/repositorio-escuro.png) · [repositório no celular](docs/screenshots/repositorio-escuro-mobile.png) · [antes e depois do tema escuro](docs/screenshots/tema-escuro-antes-depois.png).
+
+As capturas usam dados fictícios. O comparativo do tema escuro mostra a interface anterior à adoção do nome Puxiri.
+
+## Como começar
 
 | Quero… | Onde começar |
 | --- | --- |

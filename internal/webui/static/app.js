@@ -1,6 +1,6 @@
 "use strict";
 
-// Private Registry web interface. Plain browser JavaScript, no build step and
+// Puxiri web interface. Plain browser JavaScript, no build step and
 // no third-party code. Every value from the server is inserted as text, never
 // as HTML.
 
@@ -128,15 +128,15 @@ function when(promise) {
 function formatDate(value) {
   if (!value) return "";
   const date = new Date(value);
-  return isNaN(date) ? value : date.toLocaleString();
+  return isNaN(date) ? value : date.toLocaleString(document.documentElement.lang);
 }
 
 function field(label, input) { return [el("label", { for: input.id }, label), input]; }
 
-function table(headers, rows) {
+function table(headers, rows, emptyMessage = "Nada aqui ainda.") {
   return el("div", { class: "table-scroll" },
     el("table", {}, el("thead", {}, el("tr", {}, headers.map((h) => el("th", { scope: "col" }, h)))),
-      el("tbody", {}, rows.length ? rows : el("tr", {}, el("td", { colspan: headers.length, class: "muted" }, "Nada aqui ainda.")))));
+      el("tbody", {}, rows.length ? rows : el("tr", {}, el("td", { colspan: headers.length, class: "empty-state" }, emptyMessage)))));
 }
 
 function secret(title, value, note) {
@@ -145,8 +145,8 @@ function secret(title, value, note) {
     el("button", { class: "secondary", type: "button", onclick: () => navigator.clipboard && navigator.clipboard.writeText(value).then(() => toast("Copiado.")) }, "Copiar"));
 }
 
-function form(submitLabel, children, onsubmit) {
-  const node = el("form", {}, children, el("div", { class: "actions" }, el("button", { type: "submit" }, submitLabel)));
+function form(submitLabel, children, onsubmit, submitStyle = "") {
+  const node = el("form", {}, children, el("div", { class: "actions" }, el("button", { type: "submit", class: submitStyle }, submitLabel)));
   node.addEventListener("submit", async (event) => {
     event.preventDefault();
     const button = node.querySelector("button[type=submit]");
@@ -170,6 +170,11 @@ function labeledSelect(name, options, selected) {
 
 function panel(title, ...content) {
   return el("section", { class: "panel" }, el("h2", {}, title), content);
+}
+
+function pageHeading(section, title, description) {
+  return el("div", { class: "page-heading" }, el("p", { class: "eyebrow" }, section),
+    el("h1", {}, title), description && el("p", { class: "muted" }, description));
 }
 
 function actionButton(label, run, style = "secondary") {
@@ -316,9 +321,21 @@ function loginPage(params) {
   const stage = el("div");
   const show = (...nodes) => stage.replaceChildren(...nodes);
 
-  const passwordForm = form("Entrar", [field("Login", input("login_name", { autocomplete: "username", required: true })), field("Senha", input("password", { type: "password", autocomplete: "current-password", required: true }))], async (data) => {
-    const result = await when(api("POST", "/api/v1/auth/login", { login_name: data.get("login_name"), password: data.get("password") }));
-    nextStage(result.stage);
+  const loginName = input("login_name", { autocomplete: "username", required: true });
+  const password = input("password", { type: "password", autocomplete: "current-password", required: true });
+  const loginError = el("p", { class: "form-error", id: "login-error", tabindex: "-1", hidden: true });
+  const passwordForm = form("Entrar", [field("Login", loginName), field("Senha", password), loginError], async (data) => {
+    loginError.hidden = true;
+    for (const control of [loginName, password]) control.removeAttribute("aria-describedby");
+    try {
+      const result = await api("POST", "/api/v1/auth/login", { login_name: data.get("login_name"), password: data.get("password") });
+      await nextStage(result.stage);
+    } catch (error) {
+      loginError.textContent = error.code === "authentication_failed" ? error.message + " Confira o login e a senha." : error.message;
+      loginError.hidden = false;
+      for (const control of [loginName, password]) control.setAttribute("aria-describedby", loginError.id);
+      loginError.focus();
+    }
   });
 
   async function nextStage(name) {
@@ -349,7 +366,7 @@ function loginPage(params) {
 
   const forgot = state.methods && state.methods.email_recovery ? el("p", { class: "muted" }, el("a", { href: "#/forgot" }, "Esqueci minha senha")) : "";
   show(passwordForm, methods, forgot);
-  root.append(el("div", { class: "panel" }, el("h1", {}, "Entrar"), stage));
+  root.append(el("div", { class: "panel" }, pageHeading("Acesso à instalação", "Entrar", "Use sua conta para acessar os workspaces desta instalação."), stage));
   if (params.get("error")) toast("A autenticação externa falhou.", true);
   if (params.get("stage")) nextStage(params.get("stage"));
   return root;
@@ -358,7 +375,8 @@ function loginPage(params) {
 async function workspacesPage() {
   const data = await when(api("GET", "/api/v1/workspaces?limit=100"));
   const rows = data.workspaces.map((w) => el("tr", {}, el("td", {}, el("a", { href: "#/w/" + w.workspace_id }, w.display_name)), el("td", {}, el("code", {}, w.slug)), el("td", {}, w.role)));
-  return el("div", {}, el("h1", {}, "Workspaces"), el("div", { class: "panel" }, table(["Nome", "Slug", "Seu papel"], rows)),
+  return el("div", {}, pageHeading("Catálogo", "Workspaces", "Escolha um workspace para acessar seus repositórios e membros."),
+    el("div", { class: "panel" }, table(["Nome", "Slug", "Seu papel"], rows, "Você ainda não tem workspaces. Crie um abaixo para começar.")),
     el("div", { class: "panel" }, el("h2", {}, "Novo workspace"), form("Criar", [el("div", { class: "row" }, el("div", {}, field("Slug", input("slug", { required: true, pattern: "[a-z0-9-]+" }))), el("div", {}, field("Nome", input("display_name", { required: true }))))], async (form) => {
       const created = await when(api("POST", "/api/v1/workspaces", { slug: form.get("slug"), display_name: form.get("display_name") }));
       go("#/w/" + created.workspace_id);
@@ -366,7 +384,7 @@ async function workspacesPage() {
 }
 
 function tabs(base, current, entries) {
-  return el("div", { class: "tabs" }, entries.map(([key, label]) =>
+  return el("nav", { class: "tabs", "aria-label": "Seções desta página" }, entries.map(([key, label]) =>
     el("a", { href: base + "/" + key, class: key === current ? "active" : "", "aria-current": key === current && "page" }, label)));
 }
 
@@ -382,7 +400,7 @@ async function workspacePage(workspace, tab, params) {
   entries.push(["review", "Revisar por ID"], ["artifact", "Artefatos por ID"]);
   tab = tab || "repositories";
   const body = el("div");
-  const page = el("div", {}, el("h1", {}, current.display_name), tabs(base, tab, entries), body);
+  const page = el("div", {}, pageHeading("Workspace", current.display_name), tabs(base, tab, entries), body);
   if (state.session.instance_admin) {
     page.append(el("p", {}, el("a", { href: "#/admin/quotas?" + new URLSearchParams({ workspace_id: workspace }) }, "Quota do workspace")));
   }
@@ -436,7 +454,7 @@ async function workspaceRepositoryTool(workspace, tab, params) {
 
 async function repositoriesTab(workspace, manager) {
   const data = await when(api("GET", "/api/v1/workspaces/" + workspace + "/repositories?limit=100"));
-  const rows = data.repositories.map((r) => el("tr", {}, el("td", {}, el("a", { href: "#/w/" + workspace + "/r/" + r.repository_id }, r.display_name)), el("td", {}, el("span", { class: "badge" }, r.format)), el("td", {}, r.visibility)));
+  const rows = data.repositories.map((r) => el("tr", {}, el("td", {}, el("a", { href: "#/w/" + workspace + "/r/" + r.repository_id }, r.display_name)), el("td", {}, el("span", { class: "badge format" }, r.format)), el("td", {}, VISIBILITY[r.visibility] || r.visibility)));
   const nodes = [el("div", { class: "panel" }, table(["Repositório", "Formato", "Visibilidade"], rows))];
   if (manager) {
     nodes.push(el("div", { class: "panel" }, el("h2", {}, "Novo repositório"), form("Criar", [el("div", { class: "row" }, el("div", {}, field("Slug", input("slug", { required: true }))), el("div", {}, field("Nome", input("display_name", { required: true }))), el("div", {}, field("Formato", select("format", FORMATS, "npm"))))], async (form) => {
@@ -527,7 +545,11 @@ async function repositoryPage(workspace, repository, tab, params) {
   if (current.format === "generic") entries.push(["artifacts", "Artefatos"]);
   tab = tab || "setup";
   const body = el("div");
-  const page = el("div", {}, el("p", {}, el("a", { href: "#/w/" + workspace }, "← workspace")), el("h1", {}, current.display_name, " ", el("span", { class: "badge" }, current.format)), tabs(base, tab, entries), body);
+  const heading = el("div", { class: "page-heading" },
+    el("a", { class: "breadcrumb", href: "#/w/" + workspace }, "← Voltar ao workspace"),
+    el("p", { class: "eyebrow" }, "Repositório"),
+    el("div", { class: "title-line" }, el("h1", {}, current.display_name), el("span", { class: "badge format" }, current.format)));
+  const page = el("div", {}, heading, tabs(base, tab, entries), body);
   if (state.session.instance_admin && current.format === "generic") {
     page.append(el("p", {}, el("a", { href: "#/admin/quotas?" + new URLSearchParams({ workspace_id: workspace, repository_id: repository }) }, "Quota do repositório")));
   }
@@ -557,7 +579,32 @@ function setupTab(workspace, repository) {
     go: "GOPROXY=" + origin + "/go/" + workspace + "/" + id + "\nGONOSUMDB=<seu módulo>\n# credenciais em ~/.netrc com o token de leitura",
     generic: "Envio e download pela API: /api/v1/workspaces/" + workspace + "/repositories/" + id + "/artifacts",
   };
-  return el("div", { class: "panel" }, el("p", { class: "muted" }, "Configuração do cliente. Gere os tokens na aba “Meus tokens”."), el("code", { class: "secret" }, snippets[repository.format] || ""), el("p", { class: "muted" }, "ID do repositório: ", el("code", {}, id)));
+  const snippet = snippets[repository.format];
+  const configFile = { npm: ".npmrc", cargo: ".cargo/config.toml" }[repository.format];
+  const tokensURL = "#/w/" + workspace + "/r/" + id + "/tokens";
+  const configuration = panel("Configuração do cliente",
+    el("p", { class: "muted" }, "Gere os tokens em ", el("a", { href: tokensURL }, "Meus tokens"), "."),
+    snippet ? [
+      configFile && el("span", { class: "command-label", translate: "no" }, configFile),
+      el("pre", { class: "command-block", translate: "no" }, el("code", {}, snippet)),
+      actionButton("Copiar configuração", async () => {
+        if (!navigator.clipboard) {
+          toast("Área de transferência indisponível. Selecione e copie o texto.", true);
+          return;
+        }
+        try {
+          await navigator.clipboard.writeText(snippet);
+          toast("Configuração copiada.");
+        } catch {
+          toast("Não foi possível copiar. Selecione e copie o texto.", true);
+        }
+      }, ""),
+    ] : el("p", { class: "muted" }, "Nenhum exemplo de configuração disponível para este formato."));
+  const metadata = el("aside", { class: "panel inventory-meta", "aria-labelledby": "repository-identity" },
+    el("h2", { id: "repository-identity" }, "Identificação"),
+    el("dl", {}, el("dt", {}, "Visibilidade"), el("dd", {}, VISIBILITY[repository.visibility] || "—"),
+      el("dt", {}, "ID do repositório"), el("dd", {}, el("code", { translate: "no" }, id))));
+  return el("div", { class: "details-grid" }, configuration, metadata);
 }
 
 async function tokensTab(workspace, repository) {
@@ -706,14 +753,14 @@ async function reviewsTab(workspace, repository, cursor, hash = "#/w/" + workspa
             throw new Error("Informe um motivo de até 1000 bytes.");
           }
           await when(decide("reject", { reason }));
-        });
+        }, "danger");
       return el("tr", {}, el("td", {}, name, oci && el("div", {}, el("code", {}, item.digest))),
         el("td", {}, el("code", {}, publisher), oci && el("div", {}, formatDate(item.submitted_at))),
         el("td", {}, el("a", { href: path + (oci ? "/manifest" : "/archive") }, oci ? "Baixar manifesto" : "Baixar arquivo")),
         el("td", {}, publisher === state.session.user_id ? "Seu envio" : [
           actionButton("Aprovar", async () => {
             if (confirm("Aprovar " + name + " para publicação?")) await decide("approve");
-          }),
+          }, ""),
           reject,
         ]));
     });
@@ -926,7 +973,7 @@ async function accountPage() {
       }));
     } }, "Cadastrar TOTP"));
   }
-  return el("div", {}, el("h1", {}, "Conta"),
+  return el("div", {}, pageHeading("Identidade", "Conta", "Gerencie seus métodos de entrada e recuperação."),
     el("div", { class: "panel" }, el("p", {}, el("strong", {}, s.display_name || ""), " ", s.login_name ? el("code", {}, s.login_name) : ""), el("p", { class: "muted" }, "TOTP: ", s.has_totp ? "cadastrado" : "não cadastrado", " · sessão: ", s.level, s.mfa_recent ? " (MFA recente)" : ""), totp),
     address ? emailPanel(address) : "",
     el("div", { class: "panel" }, el("h2", {}, "Passkeys"), table(["Nome", "Criada", "Último uso", ""], rows),
@@ -967,10 +1014,11 @@ function emailAdminPanel(mail) {
 
 async function adminPage(tab, params) {
   if (!state.session.instance_admin) {
-    return panel("Administração", el("p", { class: "error" }, MESSAGES.forbidden));
+    return el("div", {}, pageHeading("Instalação", "Administração"), el("p", { class: "panel error" }, MESSAGES.forbidden));
   }
   const entries = [["settings", "Configurações"], ["quotas", "Quotas"], ["jobs", "Manutenção e tarefas"]];
-  const page = el("div", {}, el("h1", {}, "Administração"), tabs("#/admin", tab || "settings", entries));
+  const page = el("div", {}, pageHeading("Instalação", "Administração", "Acompanhe a operação e defina as políticas desta instalação."),
+    tabs("#/admin", tab || "settings", entries));
   if (tab === "quotas") {
     page.append(await adminQuotaPage(params));
   } else if (tab === "jobs") {
@@ -1001,15 +1049,15 @@ async function adminSettings() {
       }));
   });
   const recovery = el("div");
-  return el("div", {},
-    el("div", { class: "panel" }, el("h2", {}, "Cadastro"), el("p", {}, "Política atual: ", el("code", {}, policy.policy)),
+  const access = el("div", {}, visibility,
+    el("div", { class: "panel" }, el("h2", {}, "Cadastro"),
+      el("p", {}, "Política atual: ", el("strong", {}, policy.policy === "closed" ? "Fechado" : "Por convite")),
       el("button", { type: "button", class: "secondary", onclick: async () => {
         await when(api("PUT", "/api/v1/admin/signup-policy", { policy: policy.policy === "closed" ? "invitations" : "closed" }));
         go("#/admin");
-      } }, policy.policy === "closed" ? "Permitir cadastro por convite" : "Fechar cadastro")),
-    visibility,
+      } }, policy.policy === "closed" ? "Permitir cadastro por convite" : "Fechar cadastro")));
+  const operations = el("div", {}, mail ? emailAdminPanel(mail) : "",
     replication ? el("div", { class: "panel" }, el("h2", {}, "Replicação do banco"), replication.enabled ? el("p", {}, "Estado: ", el("strong", {}, replication.health), " · atraso ", String(replication.lag_seconds || 0), " s · último envio ", formatDate(replication.last_synced_at) || "—") : el("p", { class: "muted" }, "Desligada.")) : "",
-    mail ? emailAdminPanel(mail) : "",
     el("div", { class: "panel" }, el("h2", {}, "Recuperar uma conta"), recovery, form("Gerar link", [el("div", { class: "row" }, el("div", {}, field("ID do usuário", input("user", { required: true }))), el("div", {}, el("label", {}, input("reset_mfa", { type: "checkbox" }), " remover TOTP e passkeys")),
       state.methods && state.methods.email_recovery ? el("div", {}, el("label", {}, input("send_email", { type: "checkbox" }), " enviar ao e-mail confirmado da pessoa")) : "")], async (form) => {
       const issued = await when(api("POST", "/api/v1/admin/users/" + encodeURIComponent(form.get("user")) + "/recovery", { reset_mfa: form.get("reset_mfa") === "on", send_email: form.get("send_email") === "on" }));
@@ -1019,6 +1067,7 @@ async function adminSettings() {
       }
       recovery.replaceChildren(secret("Link de recuperação", location.origin + "/#/recover?token=" + encodeURIComponent(issued.token), "Entregue à pessoa por um canal seu. Vale uma vez, por 24 horas."));
     })));
+  return el("div", { class: "admin-grid" }, access, operations);
 }
 
 async function adminQuotaPage(params) {
@@ -1176,11 +1225,19 @@ function verifyEmailPage(params) {
 // ---------- router ----------
 
 let renderRevision = 0;
+let renderedPath;
+
+document.getElementById("skip-link").addEventListener("click", (event) => {
+  event.preventDefault();
+  app.focus();
+});
+
 async function render() {
   const revision = ++renderRevision;
   const [path, query] = (location.hash.slice(1) || "/").split("?");
   const params = new URLSearchParams(query || "");
   const parts = path.split("/").filter(Boolean);
+  app.setAttribute("aria-busy", "true");
   if (!state.methods) state.methods = await api("GET", "/api/v1/auth/methods").catch(() => ({ passkeys: false, muira: false }));
   if (state.session === null) await loadSession();
   const signedIn = state.session && (state.session.level === "standard" || state.session.level === "mfa");
@@ -1197,9 +1254,25 @@ async function render() {
     else if (parts[0] === "w") page = await workspacePage(parts[1], parts[2], params);
     else page = await workspacesPage();
   } catch (error) {
-    page = el("div", { class: "panel error" }, error.message);
+    page = el("section", { class: "panel status-panel error" }, el("h1", {}, "Não foi possível abrir esta página"),
+      el("p", {}, error.message), actionButton("Tentar novamente", render));
   }
-  if (revision === renderRevision) app.replaceChildren(page);
+  if (revision === renderRevision) {
+    app.replaceChildren(page);
+    app.setAttribute("aria-busy", "false");
+    const activeSection = parts[0] === "account" ? "account" : parts[0] === "admin" ? "admin" : "workspaces";
+    for (const section of ["workspaces", "account", "admin"]) {
+      const link = document.getElementById("nav-" + section);
+      if (signedIn && section === activeSection) link.setAttribute("aria-current", "location");
+      else link.removeAttribute("aria-current");
+    }
+    if (renderedPath !== undefined && renderedPath !== path) {
+      const heading = app.querySelector("h1") || app;
+      heading.setAttribute("tabindex", "-1");
+      heading.focus({ preventScroll: true });
+    }
+    renderedPath = path;
+  }
 }
 
 window.addEventListener("hashchange", render);
