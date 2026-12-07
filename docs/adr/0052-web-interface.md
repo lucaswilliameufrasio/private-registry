@@ -13,9 +13,13 @@ Telas: entrar (senha com TOTP ou cadastro de TOTP, passkey, Muira), workspaces, 
 
 Endpoints novos de apoio: `GET /api/v1/auth/methods` (métodos de login disponíveis, sem sessão), `GET /api/v1/auth/session` (quem está logado e em que nível) e `GET /api/v1/workspaces/{w}/members` (membros ativos, para qualquer membro). O callback do Muira redireciona de volta para a interface quando é uma navegação do navegador.
 
+### Identidade e composição — dezembro de 2026
+
+Adotamos o [sistema visual do catálogo](../design-system.md) para distinguir o contexto da instalação da tarefa do repositório. Entre uma navegação superior com metadados empilhados e uma coluna lateral permanente em desktop, escolhemos a segunda: o comando e a identificação permanecem juntos. A faixa superior e a pilha retornam em telas estreitas. O custo é a menor largura para comandos em desktop, tratada com quebra visual que preserva o texto copiado. Os recursos continuam locais e embutidos, sob a mesma CSP.
+
 ## Limites
 
-Não cobre política de visibilidade, quotas, tags imutáveis e exclusões OCI, revisões de Cargo/npm/Pub, jobs de manutenção nem a API de artefatos genéricos; esses continuam pela API. Sem internacionalização (só português). Não há QR code do TOTP: a chave e a URL `otpauth://` aparecem em texto.
+A interface cobre as tarefas descritas no [guia de operação](../usable-delivery.md#interface-web). As operações que não aparecem nas telas continuam disponíveis pela API. A interface está em português. No cadastro de TOTP, a chave e a URL `otpauth://` aparecem em texto.
 
 ## Evidência
 

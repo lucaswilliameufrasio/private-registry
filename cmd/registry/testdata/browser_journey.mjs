@@ -134,6 +134,16 @@ await submit("Criar");
 await waitFor(has("Como usar"), "repository page");
 await waitFor(has("/npm/"), "npm setup snippet");
 const repositoryHash = await evaluate("location.hash");
+const npmSnippet = await evaluate(`document.querySelector(".command-block code").textContent`);
+if (!/^@escopo:registry=https:\/\/[^\n]+\n\/\/[^\n]+\/:_authToken=<TOKEN>$/.test(npmSnippet)) {
+  throw new Error("expected the complete two-line .npmrc configuration");
+}
+await send("Browser.grantPermissions", { origin, permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"] });
+await submit("Copiar configuração");
+await waitFor(has("Configuração copiada."), "npm setup clipboard confirmation");
+if (await evaluate("navigator.clipboard.readText()") !== npmSnippet) {
+  throw new Error("copied .npmrc configuration did not preserve the original lines");
+}
 
 step("grant access and issue a token");
 await visit(repositoryHash + "/grants");

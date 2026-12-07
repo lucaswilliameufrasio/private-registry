@@ -3,21 +3,46 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Private Registry</title>
+<title>Puxiri</title>
 <link rel="stylesheet" href="/ui/app.css">
 <script src="/ui/app.js" defer></script>
 </head>
 <body>
+<a class="skip-link" id="skip-link" href="#app">Ir para o conteúdo</a>
 <header class="bar">
-  <a class="brand" href="#/">Private Registry</a>
-  <nav id="nav" hidden>
-    <a href="#/">Workspaces</a>
-    <a href="#/account">Conta</a>
-    <a href="#/admin" id="nav-admin" hidden>Administração</a>
+  <a class="brand" href="#/">
+    <svg class="brand-symbol" aria-hidden="true" viewBox="0 0 32 32" fill="none">
+      <path d="M4 10 16 4 28 10v12l-12 6-12-6V10Z M4 10l12 6 12-6M16 16v12M10 7l12 6" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
+    </svg>
+    <span>Puxiri</span>
+  </a>
+  <nav id="nav" aria-label="Navegação principal" hidden>
+    <div class="nav-destinations">
+      <a href="#/" id="nav-workspaces">Workspaces</a>
+      <a href="#/account" id="nav-account">Conta</a>
+      <a href="#/admin" id="nav-admin" hidden>Administração</a>
+    </div>
     <button type="button" id="logout" class="link">Sair</button>
   </nav>
+  <div class="brand-intro">
+    <p class="eyebrow">Registry self-hosted</p>
+    <p class="brand-headline">Os pacotes<br>da sua equipe.</p>
+    <p class="brand-description">Publique e distribua artefatos com acesso definido por repositório.</p>
+    <svg class="package-diagram" aria-hidden="true" viewBox="0 0 380 230" fill="none">
+      <path d="M34 137 195 218l151-77M34 156l161 81 151-77M34 118l161 81 151-77" stroke="currentColor" opacity=".25"/>
+      <path d="m72 94 67-34 67 34v62l-67 34-67-34V94Z" class="parcel-back" stroke="currentColor"/>
+      <path d="m72 94 67 34 67-34m-67 34v62m-34-113 67 34v27l-13 7v-28" stroke="currentColor"/>
+      <path d="m171 62 67-34 67 34v62l-67 34-67-34V62Z" class="parcel-front" stroke="currentColor"/>
+      <path d="m171 62 67 34 67-34m-67 34v62m-34-113 67 34v27l-13 7V85" stroke="currentColor"/>
+      <path d="m189 102 28 14v19l-28-14z" stroke="currentColor"/>
+      <path d="m195 111 16 8m-16-2 12 6" stroke="currentColor"/>
+    </svg>
+    <div class="inventory-label" aria-hidden="true">
+      <span>WORKSPACE</span><span>REPOSITÓRIO</span><span>ARTEFATO</span>
+    </div>
+  </div>
 </header>
-<main id="app" aria-live="polite"></main>
+<main id="app" tabindex="-1" aria-live="polite" aria-busy="true"><p class="loading-state">Carregando…</p></main>
 <div id="toast" role="status" hidden></div>
 </body>
 </html>
