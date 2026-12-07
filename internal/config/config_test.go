@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"filippo.io/age"
 )
 
 func TestLoadFromDefaultsToLoopbackAndPersistentSQLite(t *testing.T) {
@@ -547,5 +549,22 @@ func TestReplicationRequiresSQLiteAndExplicitDestination(t *testing.T) {
 	environment["REGISTRY_DATABASE_DSN"] = "postgres://registry@/registry?host=/run/postgresql"
 	if _, err := LoadFrom(mapLookup(environment)); err == nil {
 		t.Error("SQLite replication was accepted with PostgreSQL")
+	}
+}
+
+func TestValidateBackupRecipientRequiresPostQuantumKey(t *testing.T) {
+	hybrid, err := age.GenerateHybridIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateBackupRecipient(hybrid.Recipient().String()); err != nil {
+		t.Fatalf("post-quantum recipient rejected: %v", err)
+	}
+	legacy, err := age.GenerateX25519Identity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateBackupRecipient(legacy.Recipient().String()); err == nil {
+		t.Fatal("expected a classical X25519 recipient to be rejected")
 	}
 }

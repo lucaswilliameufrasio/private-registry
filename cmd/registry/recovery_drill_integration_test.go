@@ -219,9 +219,9 @@ func recoveryDrillBucket(t *testing.T, ctx context.Context, custody string) map[
 	}
 }
 
-func drillWriteIdentity(t *testing.T, path string) *age.X25519Identity {
+func drillWriteIdentity(t *testing.T, path string) *age.HybridIdentity {
 	t.Helper()
-	identity, err := age.GenerateX25519Identity()
+	identity, err := age.GenerateHybridIdentity()
 	if err != nil {
 		t.Fatal(err)
 	}
