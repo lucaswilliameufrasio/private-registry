@@ -418,7 +418,10 @@ func (s *Service) ListPasskeys(ctx context.Context, userID string) ([]Passkey, e
 }
 
 func (s *Service) DeletePasskey(ctx context.Context, userID, passkeyID string) error {
-	return s.withTransaction(ctx, func(tx *sql.Tx) error {
+	now := time.Now().UTC()
+	digest := sha256.Sum256([]byte(passkeyID))
+	removalNotice := "passkey-removed:" + hex.EncodeToString(digest[:16]) + ":" + strconv.FormatInt(now.UnixMilli(), 10)
+	err := s.withTransaction(ctx, func(tx *sql.Tx) error {
 		result, err := tx.ExecContext(ctx, `DELETE FROM registry_webauthn_credentials WHERE user_id = `+bind(s.driver, 1)+` AND credential_id = `+bind(s.driver, 2), userID, passkeyID)
 		if err != nil {
 			return ErrUnavailable
@@ -426,11 +429,16 @@ func (s *Service) DeletePasskey(ctx context.Context, userID, passkeyID string) e
 		if changed, _ := result.RowsAffected(); changed != 1 {
 			return ErrPasskeyUnknown
 		}
-		now := time.Now().UTC()
-		digest := sha256.Sum256([]byte(passkeyID))
-		if err := s.notifyUser(ctx, tx, "passkey-removed:"+hex.EncodeToString(digest[:16])+":"+strconv.FormatInt(now.UnixMilli(), 10), userID, "passkey removida", now); err != nil {
-			return err
-		}
 		return s.recordRecoveryAudit(ctx, tx, userID, "", "passkey.deleted", userID)
 	})
+	if err != nil {
+		return err
+	}
+	// The security notice is auxiliary. A queue outage must not keep a removed
+	// or compromised passkey usable, so it is enqueued after the deletion and a
+	// failure is not reported as a deletion failure.
+	_ = s.withTransaction(ctx, func(tx *sql.Tx) error {
+		return s.notifyUser(ctx, tx, removalNotice, userID, "passkey removida", now)
+	})
+	return nil
 }
