@@ -99,6 +99,48 @@ func TestPostgresRestoreFailureLeavesTheTargetReusable(t *testing.T) {
 	if _, err := target.ExecContext(ctx, `CREATE SCHEMA preexisting_empty`); err != nil {
 		t.Fatal(err)
 	}
+	// public belongs to the operator. The reset after a rejected restore
+	// recreates it, so its owner and a deliberately non-default ACL must
+	// survive: PUBLIC is revoked and one test role gets USAGE only.
+	const aclRole = "restore_acl_probe"
+	if _, err := target.ExecContext(ctx, `CREATE ROLE `+aclRole); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := target.ExecContext(ctx, `REVOKE ALL ON SCHEMA public FROM PUBLIC`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := target.ExecContext(ctx, `GRANT USAGE ON SCHEMA public TO `+aclRole); err != nil {
+		t.Fatal(err)
+	}
+	var publicOwner string
+	if err := target.QueryRowContext(ctx, `SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = 'public'`).Scan(&publicOwner); err != nil {
+		t.Fatal(err)
+	}
+	checkPublic := func(stage string) {
+		t.Helper()
+		var owner string
+		if err := target.QueryRowContext(ctx, `SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = 'public'`).Scan(&owner); err != nil {
+			t.Fatal(err)
+		}
+		if owner != publicOwner {
+			t.Fatalf("%s: public owner changed from %q to %q", stage, publicOwner, owner)
+		}
+		var publicEntries int
+		if err := target.QueryRowContext(ctx, `SELECT COUNT(*) FROM pg_namespace n, aclexplode(n.nspacl) a WHERE n.nspname = 'public' AND a.grantee = 0`).Scan(&publicEntries); err != nil {
+			t.Fatal(err)
+		}
+		if publicEntries != 0 {
+			t.Fatalf("%s: public regained the privileges revoked from PUBLIC", stage)
+		}
+		var usage, create bool
+		if err := target.QueryRowContext(ctx, `SELECT has_schema_privilege($1::name, 'public', 'USAGE'), has_schema_privilege($1::name, 'public', 'CREATE')`, aclRole).Scan(&usage, &create); err != nil {
+			t.Fatal(err)
+		}
+		if !usage || create {
+			t.Fatalf("%s: captured ACL was not restored: USAGE=%t CREATE=%t", stage, usage, create)
+		}
+	}
+	checkPublic("before restore")
 	targetStore, err := storage.NewFileSystem(filepath.Join(privateDir(t, "target"), "object-store"))
 	if err != nil {
 		t.Fatal(err)
@@ -136,6 +178,7 @@ SELECT
 	if relations, routines, types := counts("preexisting_empty"); relations != 0 || routines != 0 || types != 0 {
 		t.Fatalf("rejected restore changed the pre-existing schema: %d relations, %d routines, %d types", relations, routines, types)
 	}
+	checkPublic("after the rejected restore")
 
 	// The next attempt must reach the reference check again, not fail with the
 	// non-empty guard that used to block retries.
@@ -146,6 +189,7 @@ SELECT
 	if !strings.Contains(err.Error(), "another installation") {
 		t.Fatalf("retry failed for an unexpected reason: %v", err)
 	}
+	checkPublic("after the retry reset")
 
 	// The empty guard must reject user objects that are not relations: dropping
 	// and recreating public would silently delete them.

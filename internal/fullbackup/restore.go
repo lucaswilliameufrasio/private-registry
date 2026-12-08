@@ -404,12 +404,26 @@ func validateRestoredReferences(
 	return nil
 }
 
+// postgresGrant is one privilege entry of a schema ACL, captured before
+// pg_restore so cleanup can put it back after recreating the schema.
+type postgresGrant struct {
+	grantee   string
+	privilege string
+	grantable bool
+}
+
 // postgresBaseline records the user schemas and extensions the target database
 // already had before pg_restore. Cleanup must leave them in place: they belong
-// to the operator, not to the dump.
+// to the operator, not to the dump. public is recreated by cleanup, so its
+// owner and ACL are recorded too: nspacl is captured as NULL (publicACLSet
+// false) when the target left the default in place, and as an explicit grant
+// list otherwise.
 type postgresBaseline struct {
-	schemas    map[string]struct{}
-	extensions map[string]struct{}
+	schemas      map[string]struct{}
+	extensions   map[string]struct{}
+	publicOwner  string
+	publicACL    []postgresGrant
+	publicACLSet bool
 }
 
 // requireEmptyPostgresTarget fails when any user schema holds any object: a
@@ -445,6 +459,7 @@ SELECT
 
 // capturePostgresBaseline reads the user schemas and extensions that exist
 // before a restore, so cleanup can tell them apart from what the dump added.
+// public is always reset, so its owner and ACL are captured as well.
 func capturePostgresBaseline(ctx context.Context, db *sql.DB) (postgresBaseline, error) {
 	baseline := postgresBaseline{
 		schemas:    make(map[string]struct{}),
@@ -456,7 +471,44 @@ func capturePostgresBaseline(ctx context.Context, db *sql.DB) (postgresBaseline,
 	if err := readPostgresNames(ctx, db, `SELECT extname FROM pg_extension`, baseline.extensions); err != nil {
 		return postgresBaseline{}, errors.New("target database extensions could not be inspected")
 	}
+	err := db.QueryRowContext(ctx, `SELECT pg_get_userbyid(nspowner), nspacl IS NOT NULL FROM pg_namespace WHERE nspname = 'public'`).Scan(&baseline.publicOwner, &baseline.publicACLSet)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return postgresBaseline{}, errors.New("target database public schema could not be inspected")
+	}
+	if baseline.publicACLSet {
+		granted, err := readPostgresGrants(ctx, db)
+		if err != nil {
+			return postgresBaseline{}, errors.New("target database public schema privileges could not be inspected")
+		}
+		baseline.publicACL = granted
+	}
 	return baseline, nil
+}
+
+// readPostgresGrants expands the explicit ACL of public into the grants
+// cleanup has to replay. An entry for grantee 0 is the PUBLIC pseudo-role.
+func readPostgresGrants(ctx context.Context, db *sql.DB) ([]postgresGrant, error) {
+	rows, err := db.QueryContext(ctx, `
+SELECT CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END,
+       a.privilege_type,
+       a.is_grantable
+FROM pg_namespace n
+CROSS JOIN LATERAL aclexplode(n.nspacl) a
+WHERE n.nspname = 'public' AND a.privilege_type IN ('USAGE', 'CREATE')
+ORDER BY 1, 2`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var grants []postgresGrant
+	for rows.Next() {
+		var grant postgresGrant
+		if err := rows.Scan(&grant.grantee, &grant.privilege, &grant.grantable); err != nil {
+			return nil, err
+		}
+		grants = append(grants, grant)
+	}
+	return grants, rows.Err()
 }
 
 func readPostgresNames(ctx context.Context, db *sql.DB, query string, names map[string]struct{}) error {
@@ -481,7 +533,8 @@ func readPostgresNames(ctx context.Context, db *sql.DB, query string, names map[
 // schemas and everything the target had in baseline. public is the one
 // baseline schema a dump repopulates, and requireEmptyPostgresTarget has
 // guaranteed it held no objects at all, so recreating it only removes what
-// pg_restore created.
+// pg_restore created. The schema still belongs to the operator: its owner and
+// its explicit ACL are restored, and a NULL ACL is left as the default.
 func resetPostgresTarget(ctx context.Context, db *sql.DB, baseline postgresBaseline) error {
 	extensions := make(map[string]struct{})
 	if err := readPostgresNames(ctx, db, `SELECT extname FROM pg_extension WHERE extname <> 'plpgsql'`, extensions); err != nil {
@@ -523,8 +576,35 @@ func resetPostgresTarget(ctx context.Context, db *sql.DB, baseline postgresBasel
 			return err
 		}
 	}
-	_, err = db.ExecContext(ctx, `CREATE SCHEMA IF NOT EXISTS public`)
-	return err
+	create := `CREATE SCHEMA IF NOT EXISTS public`
+	if baseline.publicOwner != "" {
+		create += ` AUTHORIZATION ` + quoteIdentifier(baseline.publicOwner)
+	}
+	if _, err := db.ExecContext(ctx, create); err != nil {
+		return err
+	}
+	if !baseline.publicACLSet {
+		return nil
+	}
+	for _, grant := range baseline.publicACL {
+		statement := `GRANT ` + grant.privilege + ` ON SCHEMA public TO ` + quotePrincipal(grant.grantee)
+		if grant.grantable {
+			statement += ` WITH GRANT OPTION`
+		}
+		if _, err := db.ExecContext(ctx, statement); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// quotePrincipal quotes a role name, except for the PUBLIC pseudo-role that a
+// captured ACL reports for grantee 0.
+func quotePrincipal(name string) string {
+	if name == "PUBLIC" {
+		return "PUBLIC"
+	}
+	return quoteIdentifier(name)
 }
 
 func quoteIdentifier(name string) string {
