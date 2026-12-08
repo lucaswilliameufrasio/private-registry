@@ -168,6 +168,8 @@ Perde-se o que foi escrito depois do último envio, e o que foi revogado depois 
 
 Com uma sessão (e MFA recente, se a conta já tiver segundo fator), `POST /api/v1/auth/passkeys/registration/start` com `{"name":"..."}` devolve as opções para `navigator.credentials.create`; o resultado vai para `.../registration/finish`. Para entrar sem senha: `.../login/start` e `.../login/finish` com o resultado de `navigator.credentials.get`. A verificação do usuário (PIN/biometria) é obrigatória e a sessão já sai com MFA. Detalhes no [ADR 0051](adr/0051-passkeys.md).
 
+As opções chegam em JSON, não no formato binário que a API WebAuthn exige: `challenge`, `user.id` e os `id` de `allowCredentials`/`excludeCredentials` são base64url e precisam virar `ArrayBuffer` antes da chamada (`PublicKeyCredential.parseCreationOptionsFromJSON`/`parseRequestOptionsFromJSON` fazem isso onde existirem; a interface web decodifica os campos à mão). A resposta do navegador também precisa ser serializada em JSON com `id`, `rawId`, `type` e os campos de `response` em base64url antes do `finish`, como faz `credentialJSON` em `internal/webui/static/app.js`.
+
 ### Quando alguém perde o acesso
 
 - Primeiro, os códigos de recuperação de MFA.
