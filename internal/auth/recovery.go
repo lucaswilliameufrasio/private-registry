@@ -119,6 +119,11 @@ func (s *Service) issueRecovery(ctx context.Context, actorUserID, targetUserID s
 		if byEmail && (!verified || !address.Valid) {
 			return ErrNoVerifiedEmail
 		}
+		// Serialize issuance per account so two concurrent requests cannot both
+		// revoke nothing and leave two usable links.
+		if err := s.lockUserAccount(ctx, tx, target.String()); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE registry_password_resets SET revoked_at_ms = `+bind(s.driver, 1)+` WHERE user_id = `+bind(s.driver, 2)+` AND used_at_ms IS NULL AND revoked_at_ms IS NULL`, now.UnixMilli(), target.String()); err != nil {
 			return ErrUnavailable
 		}
