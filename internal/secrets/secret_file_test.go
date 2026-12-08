@@ -6,7 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestLoadSecretFileRequiresPrivateWellFormedFile(t *testing.T) {
@@ -55,5 +57,22 @@ func TestLoadSecretFileRequiresPrivateWellFormedFile(t *testing.T) {
 	}
 	if _, err := LoadSecretFile(target); err == nil {
 		t.Error("multiply linked secret file was accepted")
+	}
+	fifo := filepath.Join(directory, "fifo")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rejected := make(chan error, 1)
+	go func() {
+		_, err := LoadSecretFile(fifo)
+		rejected <- err
+	}()
+	select {
+	case err := <-rejected:
+		if err == nil {
+			t.Error("FIFO secret file was accepted")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("opening a FIFO secret without a writer blocked")
 	}
 }
