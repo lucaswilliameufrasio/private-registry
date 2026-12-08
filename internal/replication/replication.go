@@ -259,7 +259,10 @@ func (r *Replicator) replicateOnce(ctx context.Context, final bool) error {
 		r.mu.Lock()
 		r.status.LastIdleAt = time.Now().UTC()
 		r.mu.Unlock()
-		return nil
+		// A prune that failed after the upload is retried even when no new
+		// changes arrive; otherwise old generations stay unbounded until the
+		// next write.
+		return r.pruneIfNeeded(ctx)
 	}
 	synced, err := replicator.SyncToS3(ctx, r.directory(), r.options.Store, r.remotePrefix(r.generation), r.options.RemoteID)
 	if err != nil {
@@ -278,11 +281,23 @@ func (r *Replicator) replicateOnce(ctx context.Context, final bool) error {
 	if !r.pruned {
 		// Only now is the current generation a complete restore point, so
 		// only now may older ones leave the bucket.
-		if err := r.prune(ctx); err != nil {
-			return fmt.Errorf("prune old SQLite replication generations: %w", err)
+		if err := r.pruneIfNeeded(ctx); err != nil {
+			return err
 		}
-		r.pruned = true
 	}
+	return nil
+}
+
+// pruneIfNeeded deletes superseded generations once per generation. A failure
+// leaves pruned false so an idle cycle retries it.
+func (r *Replicator) pruneIfNeeded(ctx context.Context) error {
+	if r.pruned {
+		return nil
+	}
+	if err := r.prune(ctx); err != nil {
+		return fmt.Errorf("prune old SQLite replication generations: %w", err)
+	}
+	r.pruned = true
 	return nil
 }
 
