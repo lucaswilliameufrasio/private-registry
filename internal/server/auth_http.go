@@ -237,7 +237,8 @@ type artifactVersionResponse struct {
 }
 
 type apiErrorResponse struct {
-	Error string `json:"error"`
+	Error   string `json:"error"`
+	Message string `json:"message,omitempty"`
 }
 
 // NewHandler composes health probes, authentication, administration, and the
@@ -1507,6 +1508,8 @@ func toArtifactVersionResponse(artifact artifacts.ArtifactVersion) artifactVersi
 
 func writeServiceError(response http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, auth.ErrPasskeyRequired):
+		writeAPIErrorWithMessage(response, http.StatusUnauthorized, "PASSKEY_REQUIRED", "use sua passkey para entrar")
 	case errors.Is(err, auth.ErrRejected), errors.Is(err, sessions.ErrSessionUnavailable):
 		writeAPIError(response, http.StatusUnauthorized, "authentication_failed")
 	case errors.Is(err, auth.ErrRateLimited):
@@ -1524,6 +1527,10 @@ func writeServiceError(response http.ResponseWriter, err error) {
 
 func writeAPIError(response http.ResponseWriter, status int, code string) {
 	writeJSON(response, status, apiErrorResponse{Error: code})
+}
+
+func writeAPIErrorWithMessage(response http.ResponseWriter, status int, code, message string) {
+	writeJSON(response, status, apiErrorResponse{Error: code, Message: message})
 }
 
 func writeJSON(response http.ResponseWriter, status int, value any) {

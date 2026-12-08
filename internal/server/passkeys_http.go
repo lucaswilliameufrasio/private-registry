@@ -63,6 +63,18 @@ func (h *authHTTP) passkeySession(response http.ResponseWriter, request *http.Re
 		return sessions.Session{}, false
 	}
 	if session.Level == sessions.LevelStandard {
+		// A standard session may add the first second factor only. If the
+		// account already has TOTP or a passkey, this session did not prove it,
+		// so another factor must not be added from here.
+		hasFactor, err := h.service.HasSecondFactor(request.Context(), session.UserID)
+		if err != nil {
+			writeServiceError(response, err)
+			return sessions.Session{}, false
+		}
+		if hasFactor {
+			writeAPIError(response, http.StatusForbidden, "mfa_required")
+			return sessions.Session{}, false
+		}
 		return session, true
 	}
 	if !requireRecentMFA(response, session) {

@@ -12,6 +12,7 @@ const WRITE_KINDS = { cargo: "cargo-write", npm: "npm-write", pub: "pub-write", 
 const WRITE_TOKEN_PATHS = { cargo: "cargo-write-tokens", npm: "npm-write-tokens", pub: "pub-write-tokens", oci: "oci-write-tokens" };
 const MESSAGES = {
   authentication_failed: "Não foi possível autenticar.",
+  passkey_required: "Use sua passkey para entrar.",
   mfa_required: "Esta ação exige um segundo fator. Cadastre TOTP ou uma passkey em Conta.",
   reauthentication_required: "Por segurança, entre de novo para confirmar sua identidade.",
   csrf_failed: "Sessão inválida. Recarregue a página.",

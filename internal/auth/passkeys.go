@@ -324,6 +324,33 @@ func (s *Service) FinishPasskeyLogin(ctx context.Context, sealed string, request
 	return credentials, nil
 }
 
+// hasPasskey reports whether the account holds at least one WebAuthn
+// credential. A passkey satisfies the local second factor by itself.
+func (s *Service) hasPasskey(ctx context.Context, userID string) (bool, error) {
+	if s == nil || s.db == nil || ctx == nil {
+		return false, ErrUnavailable
+	}
+	var exists bool
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM registry_webauthn_credentials WHERE user_id = `+bind(s.driver, 1)+`)`, userID).Scan(&exists); err != nil {
+		return false, ErrUnavailable
+	}
+	return exists, nil
+}
+
+// HasSecondFactor reports whether the account already has a local second
+// factor, either TOTP or a passkey. HTTP handlers use it to require a recent
+// MFA session before a second factor can be added or changed.
+func (s *Service) HasSecondFactor(ctx context.Context, userID string) (bool, error) {
+	has, err := s.mfa.HasActiveFactor(ctx, userID)
+	if err != nil {
+		return false, ErrUnavailable
+	}
+	if has {
+		return true, nil
+	}
+	return s.hasPasskey(ctx, userID)
+}
+
 func (s *Service) ListPasskeys(ctx context.Context, userID string) ([]Passkey, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT credential_id, name, created_at_ms, last_used_at_ms FROM registry_webauthn_credentials WHERE user_id = `+bind(s.driver, 1)+` ORDER BY created_at_ms`, userID)
 	if err != nil {

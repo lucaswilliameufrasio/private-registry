@@ -255,7 +255,7 @@ func (s *Service) CompleteMuira(ctx context.Context, sealedState, state, code, b
 	if err != nil {
 		return MuiraCompletion{}, ErrUnavailable
 	}
-	result, err := s.issuePrimarySession(ctx, userID, requiresMFA)
+	result, err := s.issuePrimarySession(ctx, userID, requiresMFA, nil)
 	if err != nil {
 		return MuiraCompletion{}, err
 	}

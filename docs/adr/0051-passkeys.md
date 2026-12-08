@@ -17,7 +17,7 @@ O plano exige passkeys na v1, e o proprietário decidiu que uma passkey pode sub
 
 ## Limites
 
-- Uma conta só com passkey que entrar por senha cai no fluxo de TOTP: a passkey não é usada como segundo fator depois da senha.
+- Uma conta só com passkey entra apenas pela passkey: o login por senha responde `401 PASSKEY_REQUIRED` ("use sua passkey para entrar") e não abre sessão nem cadastro de TOTP. Conta que também mantém TOTP continua aceitando senha seguida do código; a passkey satisfaz o segundo fator no login sem senha.
 - Cadastro obrigatório de fator para administradores continua sendo TOTP; a passkey pode ser adicionada depois.
 - Não há verificação de attestation nem lista de autenticadores permitidos.
 - Exercitado com um autenticador de software nos testes HTTP e com o autenticador virtual do Chromium pela interface web; Safari, Firefox e chaves físicas não foram testados.
