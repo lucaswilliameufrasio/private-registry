@@ -301,9 +301,13 @@ func (r *Replicator) capture(ctx context.Context) (replicator.CaptureResult, err
 	deadline := time.Now().Add(captureLockPatience)
 	pause := time.Millisecond
 	for {
+		// The snapshot instant is recorded before the capture runs. A commit
+		// that lands after this instant may or may not be inside the snapshot,
+		// so it must not be treated as already replicated.
+		attemptStartedAt := time.Now().UTC()
 		result, err := replicator.CaptureOnce(ctx, r.options.DatabasePath, r.directory(), sqliteLeaseGate)
 		if err == nil {
-			r.capturedAt = time.Now().UTC()
+			r.capturedAt = attemptStartedAt
 			return result, nil
 		}
 		if !sqliteBusy(err) || time.Now().After(deadline) {
