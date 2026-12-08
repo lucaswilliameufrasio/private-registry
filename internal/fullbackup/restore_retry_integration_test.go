@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -110,22 +111,20 @@ func TestPostgresRestoreFailureLeavesTheTargetReusable(t *testing.T) {
 	if !strings.Contains(err.Error(), "emptied") {
 		t.Fatalf("rejected restore should report an emptied target: %v", err)
 	}
-	relations := func(schema string) int {
+	counts := func(schema string) (relations, routines, types int) {
 		t.Helper()
-		var count int
 		err := target.QueryRowContext(ctx, `
-SELECT COUNT(*)
-FROM pg_class c
-JOIN pg_namespace n ON n.oid = c.relnamespace
-WHERE n.nspname = $1
-  AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')`, schema).Scan(&count)
+SELECT
+  (SELECT COUNT(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1),
+  (SELECT COUNT(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = $1),
+  (SELECT COUNT(*) FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE n.nspname = $1 AND t.typtype IN ('b', 'c', 'd', 'e', 'r', 'm'))`, schema).Scan(&relations, &routines, &types)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return count
+		return relations, routines, types
 	}
-	if left := relations("public"); left != 0 {
-		t.Fatalf("rejected restore left %d relations in public", left)
+	if relations, routines, types := counts("public"); relations != 0 || routines != 0 || types != 0 {
+		t.Fatalf("rejected restore left objects in public: %d relations, %d routines, %d types", relations, routines, types)
 	}
 	var kept int
 	if err := target.QueryRowContext(ctx, `SELECT COUNT(*) FROM pg_namespace WHERE nspname = 'preexisting_empty'`).Scan(&kept); err != nil {
@@ -134,8 +133,8 @@ WHERE n.nspname = $1
 	if kept != 1 {
 		t.Fatal("rejected restore dropped a schema that existed before it ran")
 	}
-	if left := relations("preexisting_empty"); left != 0 {
-		t.Fatalf("rejected restore populated the pre-existing schema with %d relations", left)
+	if relations, routines, types := counts("preexisting_empty"); relations != 0 || routines != 0 || types != 0 {
+		t.Fatalf("rejected restore changed the pre-existing schema: %d relations, %d routines, %d types", relations, routines, types)
 	}
 
 	// The next attempt must reach the reference check again, not fail with the
@@ -146,5 +145,103 @@ WHERE n.nspname = $1
 	}
 	if !strings.Contains(err.Error(), "another installation") {
 		t.Fatalf("retry failed for an unexpected reason: %v", err)
+	}
+
+	// The empty guard must reject user objects that are not relations: dropping
+	// and recreating public would silently delete them.
+	if _, err := target.ExecContext(ctx, `CREATE TABLE preexisting_empty.kept (id integer)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := fullbackup.RequireEmptyPostgresTargetForTest(ctx, target); err == nil {
+		t.Fatal("the empty guard accepted a pre-existing table in a user schema")
+	}
+	if _, err := target.ExecContext(ctx, `DROP TABLE preexisting_empty.kept`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := target.ExecContext(ctx, `CREATE FUNCTION public.preexisting_function() RETURNS integer LANGUAGE sql AS 'SELECT 1'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := fullbackup.RequireEmptyPostgresTargetForTest(ctx, target); err == nil {
+		t.Fatal("the empty guard accepted a pre-existing function in public")
+	}
+	if _, err := target.ExecContext(ctx, `DROP FUNCTION public.preexisting_function()`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := target.ExecContext(ctx, `CREATE TYPE public.preexisting_type AS ENUM ('one')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := fullbackup.RequireEmptyPostgresTargetForTest(ctx, target); err == nil {
+		t.Fatal("the empty guard accepted a pre-existing type in public")
+	}
+	if _, err := target.ExecContext(ctx, `DROP TYPE public.preexisting_type`); err != nil {
+		t.Fatal(err)
+	}
+	if err := fullbackup.RequireEmptyPostgresTargetForTest(ctx, target); err != nil {
+		t.Fatalf("the empty guard rejected an empty target with an empty pre-existing schema: %v", err)
+	}
+
+	// A cancelled context observed after pg_restore committed must not run the
+	// destructive cleanup: the target may hold the only evidence of an
+	// incomplete restore and has to be inspected manually. The wrapper holds a
+	// lock on the table the reference check reads, so the cancellation is
+	// observed inside validation instead of racing the pg_restore process.
+	base := t.TempDir()
+	marker := filepath.Join(base, "restored")
+	wrapper := filepath.Join(base, "pg_restore_holding_lock.sh")
+	script := `#!/bin/sh
+if [ "$1" = "--version" ]; then
+	exec pg_restore "$@"
+fi
+pg_restore "$@" || exit $?
+psql -X -q -v ON_ERROR_STOP=1 -c "BEGIN; LOCK TABLE registry_migration_checksums IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(60);" </dev/null >/dev/null 2>&1 &
+i=0
+while [ "$i" -lt 200 ]; do
+	if [ "$(psql -X -q -tA -c "SELECT COUNT(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation WHERE c.relname = 'registry_migration_checksums' AND l.mode = 'AccessExclusiveLock' AND l.granted" 2>/dev/null)" = "1" ]; then
+		break
+	fi
+	sleep 0.05
+	i=$((i+1))
+done
+: > '` + marker + `'
+exit 0
+`
+	if err := os.WriteFile(wrapper, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cancelCtx, cancelRestore := context.WithCancel(ctx)
+	defer cancelRestore()
+	options.PgRestore = wrapper
+	restored := make(chan error, 1)
+	go func() {
+		_, err := fullbackup.Restore(cancelCtx, options)
+		restored <- err
+	}()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the restore wrapper never reported that pg_restore committed")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	// Let the wrapper exit so the cancellation reaches validation rather than
+	// killing pg_restore while it is still running.
+	time.Sleep(500 * time.Millisecond)
+	cancelRestore()
+	select {
+	case err := <-restored:
+		if err == nil || !strings.Contains(err.Error(), "manual inspection") {
+			t.Fatalf("a cancelled restore should report that the target needs inspection: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("a cancelled restore did not return")
+	}
+	if relations, routines, types := counts("public"); relations == 0 && routines == 0 && types == 0 {
+		t.Fatal("a cancelled restore emptied the target instead of leaving it for inspection")
+	}
+	if _, err := target.ExecContext(ctx, `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND query LIKE '%pg_sleep(60)%'`); err != nil {
+		t.Logf("the lock holder could not be terminated: %v", err)
 	}
 }

@@ -341,23 +341,36 @@ func Restore(ctx context.Context, options RestoreOptions) (RestoreReport, error)
 			return report, err
 		}
 		// PostgreSQL cannot be inspected without restoring its dump, so the
-		// reference check runs after pg_restore committed. If it fails, empty
-		// the target again: the destination must stay reusable for the next
-		// attempt instead of blocking every retry as "not empty".
+		// reference check runs after pg_restore committed. A validation
+		// failure empties the target again so the destination stays reusable
+		// instead of blocking every retry as "not empty"; an interrupted
+		// restore is left for inspection instead.
 		if err := validateRestoredReferences(ctx, options.DB, manifest, listed); err != nil {
-			// A cancelled context must not prevent the cleanup: once
-			// pg_restore committed, leaving the target populated blocks every
-			// later retry. Detach the cleanup from cancellation and bound it.
-			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
-			resetErr := resetPostgresTarget(cleanupCtx, options.DB, baseline)
-			cancel()
-			if resetErr != nil {
-				return report, fmt.Errorf("%w; the target database also could not be emptied for a retry: %v", err, resetErr)
+			if cleanupErr := cleanRejectedRestore(ctx, options.DB, baseline); cleanupErr != nil {
+				return report, fmt.Errorf("%w; %v", err, cleanupErr)
 			}
 			return report, fmt.Errorf("%w; the target database was emptied so the restore can be retried", err)
 		}
 	}
 	return report, nil
+}
+
+// cleanRejectedRestore empties a target whose restore was rejected after
+// pg_restore committed, so a validation failure does not block every retry as
+// "not empty". The destructive reset runs only when the caller's context is
+// still live: a cancelled restore may have left the target incomplete, and
+// dropping what is there would destroy the only evidence of it. Once the reset
+// is decided, it is detached from cancellation and bounded so it can finish.
+func cleanRejectedRestore(ctx context.Context, db *sql.DB, baseline postgresBaseline) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("the target database was left untouched because the restore was interrupted and may be incomplete; it requires manual inspection before retrying: %w", err)
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
+	defer cancel()
+	if err := resetPostgresTarget(cleanupCtx, db, baseline); err != nil {
+		return fmt.Errorf("the target database also could not be emptied for a retry: %w", err)
+	}
+	return nil
 }
 
 // validateRestoredReferences checks the installation identity and the object
@@ -399,21 +412,32 @@ type postgresBaseline struct {
 	extensions map[string]struct{}
 }
 
-// requireEmptyPostgresTarget fails when any user schema holds a relation of
-// any kind. A restore may only land on a target that holds no user data, and
-// relations are not limited to tables in current_schema().
+// requireEmptyPostgresTarget fails when any user schema holds any object: a
+// relation of any kind, a routine, or a user-defined type. A restore may only
+// land on a target that holds no user data, and the destructive cleanup after
+// a rejected restore recreates public, so a pre-existing object there would be
+// lost. Empty user schemas are allowed; cleanup preserves them.
 func requireEmptyPostgresTarget(ctx context.Context, db *sql.DB) error {
-	var relations int
+	var relations, routines, types int
 	err := db.QueryRowContext(ctx, `
-SELECT COUNT(*)
-FROM pg_class c
-JOIN pg_namespace n ON n.oid = c.relnamespace
-WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
-  AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')`).Scan(&relations)
+SELECT
+  (SELECT COUNT(*)
+   FROM pg_class c
+   JOIN pg_namespace n ON n.oid = c.relnamespace
+   WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'),
+  (SELECT COUNT(*)
+   FROM pg_proc p
+   JOIN pg_namespace n ON n.oid = p.pronamespace
+   WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'),
+  (SELECT COUNT(*)
+   FROM pg_type t
+   JOIN pg_namespace n ON n.oid = t.typnamespace
+   WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+     AND t.typtype IN ('b', 'c', 'd', 'e', 'r', 'm'))`).Scan(&relations, &routines, &types)
 	if err != nil {
 		return errors.New("target database could not be inspected")
 	}
-	if relations != 0 {
+	if relations != 0 || routines != 0 || types != 0 {
 		return errors.New("target PostgreSQL database is not empty; restore-backup never overwrites data")
 	}
 	return nil
@@ -455,8 +479,9 @@ func readPostgresNames(ctx context.Context, db *sql.DB, query string, names map[
 // restore requires, so a rejected restore does not block the next attempt.
 // It drops only the extensions and schemas the dump added, keeping the system
 // schemas and everything the target had in baseline. public is the one
-// baseline schema a dump repopulates, and the empty check guarantees it held
-// no relations, so it is cleared by recreating the schema.
+// baseline schema a dump repopulates, and requireEmptyPostgresTarget has
+// guaranteed it held no objects at all, so recreating it only removes what
+// pg_restore created.
 func resetPostgresTarget(ctx context.Context, db *sql.DB, baseline postgresBaseline) error {
 	extensions := make(map[string]struct{})
 	if err := readPostgresNames(ctx, db, `SELECT extname FROM pg_extension WHERE extname <> 'plpgsql'`, extensions); err != nil {
