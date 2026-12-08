@@ -23,6 +23,7 @@ const (
 	sourceLimit              = 20
 	maxBuckets               = 50000
 	personalTokenSourceLimit = 20
+	invitationSourceLimit    = 20
 )
 
 var (
@@ -55,6 +56,25 @@ func (l *Limiter) CompletePersonalToken(ctx context.Context, source string) erro
 		return err
 	}
 	return l.reset(ctx, bucketKey("personal-token-source", canonicalSource))
+}
+
+// BeginInvitation bounds invitation redemption separately from bearer
+// authentication, so anonymous attempts against the public invitation endpoint
+// cannot lock out token users that share the same source address.
+func (l *Limiter) BeginInvitation(ctx context.Context, source string) (time.Duration, error) {
+	canonicalSource, err := normalizeSource(source)
+	if err != nil {
+		return 0, err
+	}
+	return l.begin(ctx, []bucket{{key: bucketKey("invitation-source", canonicalSource), limit: invitationSourceLimit}})
+}
+
+func (l *Limiter) CompleteInvitation(ctx context.Context, source string) error {
+	canonicalSource, err := normalizeSource(source)
+	if err != nil {
+		return err
+	}
+	return l.reset(ctx, bucketKey("invitation-source", canonicalSource))
 }
 
 type bucket struct {

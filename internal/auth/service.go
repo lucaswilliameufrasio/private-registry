@@ -137,6 +137,22 @@ func (s *Service) CompletePersonalToken(ctx context.Context, source string) erro
 	return s.attempts.CompletePersonalToken(ctx, source)
 }
 
+// BeginInvitation and CompleteInvitation use a source bucket that invitation
+// redemption does not share with personal tokens.
+func (s *Service) BeginInvitation(ctx context.Context, source string) (time.Duration, error) {
+	if s == nil || s.attempts == nil {
+		return 0, ErrUnavailable
+	}
+	return s.attempts.BeginInvitation(ctx, source)
+}
+
+func (s *Service) CompleteInvitation(ctx context.Context, source string) error {
+	if s == nil || s.attempts == nil {
+		return ErrUnavailable
+	}
+	return s.attempts.CompleteInvitation(ctx, source)
+}
+
 // Login verifies a local username/password pair and returns the next restricted
 // authentication stage. The source address must come from the accepted network
 // peer; a future HTTP adapter may use forwarded headers only from configured

@@ -239,15 +239,17 @@ func (h *authHTTP) redeemInvitation(response http.ResponseWriter, request *http.
 	writeJSON(response, http.StatusCreated, invitationAcceptedResponse{WorkspaceID: workspaceID, UserID: userID})
 }
 
-// Invitation tokens share the bounded per-source budget of personal tokens:
-// failures count, success clears the source.
+// Invitation tokens use their own bounded per-source budget: failures count,
+// success clears the source. It is not shared with personal-token validation,
+// so anonymous redemption attempts cannot lock out token users behind the same
+// NAT or proxy.
 func (h *authHTTP) beginInvitationAttempt(response http.ResponseWriter, request *http.Request) bool {
 	source, err := clientAddress(request, h.trustedProxies)
 	if err != nil {
 		writeAPIError(response, http.StatusBadRequest, "invalid_request")
 		return false
 	}
-	if _, err := h.service.BeginPersonalToken(request.Context(), source); err != nil {
+	if _, err := h.service.BeginInvitation(request.Context(), source); err != nil {
 		writeServiceError(response, err)
 		return false
 	}
@@ -256,6 +258,6 @@ func (h *authHTTP) beginInvitationAttempt(response http.ResponseWriter, request 
 
 func (h *authHTTP) completeInvitationAttempt(request *http.Request) {
 	if source, err := clientAddress(request, h.trustedProxies); err == nil {
-		_ = h.service.CompletePersonalToken(request.Context(), source)
+		_ = h.service.CompleteInvitation(request.Context(), source)
 	}
 }
