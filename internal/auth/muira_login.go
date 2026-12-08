@@ -375,6 +375,9 @@ func (s *Service) linkMuiraIdentity(ctx context.Context, actorUserID, userID, su
 			_ = tx.Rollback()
 		}
 	}()
+	if err := database.ReserveWrite(ctx, tx, s.driver); err != nil {
+		return ErrUnavailable
+	}
 	if err := s.insertMuiraIdentity(ctx, tx, userID, subject, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 		return err
 	}
@@ -388,10 +391,15 @@ func (s *Service) linkMuiraIdentity(ctx context.Context, actorUserID, userID, su
 }
 
 // insertMuiraIdentity enforces one Muira identity per account and one account
-// per Muira subject for the configured issuer.
+// per Muira subject for the configured issuer. The account row is locked so two
+// concurrent links with different subjects cannot both observe an unlinked
+// account and insert.
 func (s *Service) insertMuiraIdentity(ctx context.Context, tx *sql.Tx, userID, subject, now string) error {
 	if !validMuiraSubject(subject) {
 		return ErrMuiraInvalid
+	}
+	if err := s.lockUserAccount(ctx, tx, userID); err != nil {
+		return err
 	}
 	var taken bool
 	query := `SELECT EXISTS (SELECT 1 FROM registry_external_identities WHERE provider_id = 'muira' AND issuer = ` + bind(s.driver, 1) + ` AND (subject = ` + bind(s.driver, 2) + ` OR user_id = ` + bind(s.driver, 3) + `))`

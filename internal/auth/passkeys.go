@@ -230,7 +230,7 @@ func (s *Service) FinishPasskeyRegistration(ctx context.Context, userID, sealed 
 	id := base64.RawURLEncoding.EncodeToString(credential.ID)
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	err = s.withTransaction(ctx, func(tx *sql.Tx) error {
-		if err := s.lockPasskeyAccount(ctx, tx, userID); err != nil {
+		if err := s.lockUserAccount(ctx, tx, userID); err != nil {
 			return err
 		}
 		if firstFactorOnly {
@@ -269,9 +269,9 @@ func (s *Service) FinishPasskeyRegistration(ctx context.Context, userID, sealed 
 	return Passkey{ID: id, Name: ceremony.Name, CreatedAt: now}, nil
 }
 
-// lockPasskeyAccount serializes passkey writes for one account. SQLite already
+// lockUserAccount serializes sensitive writes for one account. SQLite already
 // holds the installation write reservation; Postgres locks the account row.
-func (s *Service) lockPasskeyAccount(ctx context.Context, tx *sql.Tx, userID string) error {
+func (s *Service) lockUserAccount(ctx context.Context, tx *sql.Tx, userID string) error {
 	if s.driver != config.Postgres {
 		return nil
 	}
