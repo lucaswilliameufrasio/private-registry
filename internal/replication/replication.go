@@ -112,11 +112,10 @@ func (s Status) Evaluate(now time.Time) (Health, time.Duration) {
 // LastSyncedAt is the instant of the capture that was uploaded, not the end of
 // the upload, so a transaction committed while a slow upload ran still counts
 // as lag. Only a cycle that observed no change since the last capture may move
-// the reference to its own end.
+// the reference to its own end. A later failure does not make an earlier
+// confirmed instant older: the newest of the two remains the last moment the
+// bucket was known to be current.
 func (s Status) LastCurrentAt() time.Time {
-	if s.ConsecutiveFails != 0 {
-		return s.LastSyncedAt
-	}
 	if s.LastIdleAt.After(s.LastSyncedAt) {
 		return s.LastIdleAt
 	}

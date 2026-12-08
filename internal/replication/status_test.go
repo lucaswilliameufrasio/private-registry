@@ -25,6 +25,7 @@ func TestStatusEvaluate(t *testing.T) {
 		{"cycles stopped", Status{StartedAt: start, Interval: interval, LastSyncedAt: start, LastCycleAt: start}, start.Add(2 * time.Minute), HealthLagging, 2 * time.Minute},
 		// A failing cycle is not evidence of currency, even if recent.
 		{"failing after a sync", Status{StartedAt: start, Interval: interval, LastSyncedAt: start, LastCycleAt: start.Add(time.Hour), ConsecutiveFails: 2}, start.Add(time.Hour), HealthFailing, time.Hour},
+		{"failing after an idle cycle", Status{StartedAt: start, Interval: interval, LastSyncedAt: start, LastIdleAt: start.Add(time.Hour), LastCycleAt: start.Add(time.Hour), ConsecutiveFails: 1}, start.Add(time.Hour + 5*time.Second), HealthFailing, 5 * time.Second},
 		{"failing from the start", Status{StartedAt: start, Interval: interval, LastCycleAt: start.Add(time.Minute), ConsecutiveFails: 1}, start.Add(time.Minute), HealthFailing, time.Minute},
 	} {
 		health, lag := item.status.Evaluate(item.now)
