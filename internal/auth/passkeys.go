@@ -429,16 +429,14 @@ func (s *Service) DeletePasskey(ctx context.Context, userID, passkeyID string) e
 		if changed, _ := result.RowsAffected(); changed != 1 {
 			return ErrPasskeyUnknown
 		}
+		// The notice is queued in the same transaction as the deletion: the
+		// outbox is part of the same database, so it is exactly as available
+		// as the deletion itself. Either the passkey is gone and the notice is
+		// durable, or neither change commits and the removal can be retried.
+		if err := s.notifyUser(ctx, tx, removalNotice, userID, "passkey removida", now); err != nil {
+			return err
+		}
 		return s.recordRecoveryAudit(ctx, tx, userID, "", "passkey.deleted", userID)
 	})
-	if err != nil {
-		return err
-	}
-	// The security notice is auxiliary. A queue outage must not keep a removed
-	// or compromised passkey usable, so it is enqueued after the deletion and a
-	// failure is not reported as a deletion failure.
-	_ = s.withTransaction(ctx, func(tx *sql.Tx) error {
-		return s.notifyUser(ctx, tx, removalNotice, userID, "passkey removida", now)
-	})
-	return nil
+	return err
 }

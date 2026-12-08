@@ -58,6 +58,18 @@ func (q *recordingQueue) count(template email.Template) int {
 	return n
 }
 
+type failingQueue struct {
+	recordingQueue
+	fail bool
+}
+
+func (q *failingQueue) EnqueueTx(ctx context.Context, tx *sql.Tx, key string, message email.Message) error {
+	if q.fail {
+		return errors.New("queue unavailable")
+	}
+	return q.recordingQueue.EnqueueTx(ctx, tx, key, message)
+}
+
 func linkToken(t *testing.T, link string) string {
 	t.Helper()
 	_, query, found := strings.Cut(link, "?")
@@ -224,6 +236,39 @@ func TestFactorChangesSendNotices(t *testing.T) {
 	}
 	if err := f.service.DeletePasskey(ctx, user, "synthetic-credential-id"); err != nil {
 		t.Fatal(err)
+	}
+	if notice := queue.last(t, email.TemplateSecurityNotice); !strings.Contains(notice.Data["event_label"], "passkey removida") {
+		t.Fatalf("passkey removal notice: %+v", notice)
+	}
+}
+
+func TestPasskeyDeletionKeepsNoticeWithDeletion(t *testing.T) {
+	ctx := context.Background()
+	f := newSQLiteFixture(t)
+	queue := &failingQueue{fail: true}
+	if err := f.service.EnableEmail(queue, "https://registry.example"); err != nil {
+		t.Fatal(err)
+	}
+	user := f.addAccount(t, "eve", "active", false, "")
+	if _, err := f.db.ExecContext(ctx, `UPDATE registry_users SET email = 'eve@example.com', email_verified = 1 WHERE user_id = ?`, user); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.ExecContext(ctx, `INSERT INTO registry_webauthn_credentials (credential_id, user_id, name, credential, sign_count, created_at_ms) VALUES ('synthetic-credential-id', ?, 'Key', x'7b7d', 0, 1)`, user); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.service.DeletePasskey(ctx, user, "synthetic-credential-id"); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("deletion with unavailable queue: %v", err)
+	}
+	var count int
+	if err := f.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM registry_webauthn_credentials WHERE user_id = ?`, user).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("failed notice kept no passkey to retry: count=%d err=%v", count, err)
+	}
+	queue.fail = false
+	if err := f.service.DeletePasskey(ctx, user, "synthetic-credential-id"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM registry_webauthn_credentials WHERE user_id = ?`, user).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("retry did not remove passkey: count=%d err=%v", count, err)
 	}
 	if notice := queue.last(t, email.TemplateSecurityNotice); !strings.Contains(notice.Data["event_label"], "passkey removida") {
 		t.Fatalf("passkey removal notice: %+v", notice)
