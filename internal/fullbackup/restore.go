@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"filippo.io/age"
 	"private-registry/internal/config"
@@ -334,28 +335,104 @@ func Restore(ctx context.Context, options RestoreOptions) (RestoreReport, error)
 			return report, err
 		}
 		// PostgreSQL cannot be inspected without restoring its dump, so the
-		// reference check runs after pg_restore committed. It still refuses to
-		// report success for a database that names a missing object.
-		known, knownErr := knownSchema(ctx, options.DB)
-		if knownErr != nil {
-			return report, knownErr
-		}
-		if known {
-			installation, referenced, err := readInstallation(ctx, options.DB, config.Postgres)
-			if err != nil {
-				return report, err
+		// reference check runs after pg_restore committed. If it fails, empty
+		// the target again: the destination must stay reusable for the next
+		// attempt instead of blocking every retry as "not empty".
+		if err := validateRestoredReferences(ctx, options.DB, manifest, listed); err != nil {
+			if resetErr := resetPostgresTarget(ctx, options.DB); resetErr != nil {
+				return report, fmt.Errorf("%w; the target database also could not be emptied for a retry: %v", err, resetErr)
 			}
-			if installation != manifest.InstallationID {
-				return report, errors.New("backed-up database belongs to another installation than its manifest says")
-			}
-			for key := range referenced {
-				if _, ok := listed[key]; !ok {
-					return report, fmt.Errorf("backed-up database references object %s/%s that the backup does not contain", key.WorkspaceID, key.SHA256)
-				}
-			}
+			return report, fmt.Errorf("%w; the target database was emptied so the restore can be retried", err)
 		}
 	}
 	return report, nil
+}
+
+// validateRestoredReferences checks the installation identity and the object
+// references of a restored PostgreSQL database. A schema this build does not
+// know is left to the schema check that serve performs.
+func validateRestoredReferences(
+	ctx context.Context,
+	db *sql.DB,
+	manifest Manifest,
+	listed map[storage.ObjectKey]struct{},
+) error {
+	known, err := knownSchema(ctx, db)
+	if err != nil {
+		return err
+	}
+	if !known {
+		return nil
+	}
+	installation, referenced, err := readInstallation(ctx, db, config.Postgres)
+	if err != nil {
+		return err
+	}
+	if installation != manifest.InstallationID {
+		return errors.New("backed-up database belongs to another installation than its manifest says")
+	}
+	for key := range referenced {
+		if _, ok := listed[key]; !ok {
+			return fmt.Errorf("backed-up database references object %s/%s that the backup does not contain", key.WorkspaceID, key.SHA256)
+		}
+	}
+	return nil
+}
+
+// resetPostgresTarget returns the target database to the empty state that a
+// restore requires, so a rejected restore does not block the next attempt.
+// It drops the extensions and schemas the dump created, keeping the system
+// schemas and plpgsql, and recreates public.
+func resetPostgresTarget(ctx context.Context, db *sql.DB) error {
+	extensions, err := db.QueryContext(ctx, `SELECT extname FROM pg_extension WHERE extname <> 'plpgsql'`)
+	if err != nil {
+		return err
+	}
+	var names []string
+	for extensions.Next() {
+		var name string
+		if err := extensions.Scan(&name); err != nil {
+			extensions.Close()
+			return err
+		}
+		names = append(names, name)
+	}
+	if err := extensions.Close(); err != nil {
+		return err
+	}
+	for _, name := range names {
+		if _, err := db.ExecContext(ctx, `DROP EXTENSION IF EXISTS `+quoteIdentifier(name)+` CASCADE`); err != nil {
+			return err
+		}
+	}
+
+	schemas, err := db.QueryContext(ctx, `SELECT nspname FROM pg_namespace WHERE nspname !~ '^pg_' AND nspname <> 'information_schema'`)
+	if err != nil {
+		return err
+	}
+	names = names[:0]
+	for schemas.Next() {
+		var name string
+		if err := schemas.Scan(&name); err != nil {
+			schemas.Close()
+			return err
+		}
+		names = append(names, name)
+	}
+	if err := schemas.Close(); err != nil {
+		return err
+	}
+	for _, name := range names {
+		if _, err := db.ExecContext(ctx, `DROP SCHEMA IF EXISTS `+quoteIdentifier(name)+` CASCADE`); err != nil {
+			return err
+		}
+	}
+	_, err = db.ExecContext(ctx, `CREATE SCHEMA IF NOT EXISTS public`)
+	return err
+}
+
+func quoteIdentifier(name string) string {
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }
 
 // knownSchema reports whether db holds the schema version whose object
