@@ -563,6 +563,18 @@ func (s *Service) RequireInstanceAdministrator(ctx context.Context, actorUserID 
 	return nil
 }
 
+// WithInstallationWriteTransaction serializes a short background write under
+// the same installation coordination lock used by publications, grants and
+// membership changes. It is for maintenance that races with those writes, such
+// as releasing unreferenced catalog rows. The callback must not perform network
+// or storage I/O.
+func (s *Service) WithInstallationWriteTransaction(ctx context.Context, operation func(*sql.Tx) error) error {
+	if s == nil || s.db == nil || ctx == nil || operation == nil {
+		return errors.New("installation write transaction is unavailable")
+	}
+	return s.withWriteTransaction(ctx, operation)
+}
+
 func (s *Service) withWriteTransaction(ctx context.Context, operation func(*sql.Tx) error) (retErr error) {
 	if s == nil || s.db == nil || operation == nil {
 		return errors.New("repository service is not initialized")

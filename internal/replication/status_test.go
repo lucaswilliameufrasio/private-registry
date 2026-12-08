@@ -18,7 +18,10 @@ func TestStatusEvaluate(t *testing.T) {
 		{"nothing uploaded yet", Status{StartedAt: start, Interval: interval}, start.Add(10 * time.Second), HealthPending, 10 * time.Second},
 		{"just synced", Status{StartedAt: start, Interval: interval, LastSyncedAt: start.Add(time.Second), LastCycleAt: start.Add(time.Second)}, start.Add(11 * time.Second), HealthCurrent, 10 * time.Second},
 		// An idle database keeps the bucket current without new uploads.
-		{"idle after sync", Status{StartedAt: start, Interval: interval, LastSyncedAt: start, LastCycleAt: start.Add(time.Hour)}, start.Add(time.Hour + 5*time.Second), HealthCurrent, 5 * time.Second},
+		{"idle after sync", Status{StartedAt: start, Interval: interval, LastSyncedAt: start, LastCycleAt: start.Add(time.Hour), LastIdleAt: start.Add(time.Hour)}, start.Add(time.Hour + 5*time.Second), HealthCurrent, 5 * time.Second},
+		// A slow upload does not advance currency to its own end: a commit
+		// after the capture still counts as lag until the next idle cycle.
+		{"slow upload ends after capture", Status{StartedAt: start, Interval: interval, LastSyncedAt: start, LastCycleAt: start.Add(2 * time.Hour)}, start.Add(2*time.Hour + time.Second), HealthLagging, 2*time.Hour + time.Second},
 		{"cycles stopped", Status{StartedAt: start, Interval: interval, LastSyncedAt: start, LastCycleAt: start}, start.Add(2 * time.Minute), HealthLagging, 2 * time.Minute},
 		// A failing cycle is not evidence of currency, even if recent.
 		{"failing after a sync", Status{StartedAt: start, Interval: interval, LastSyncedAt: start, LastCycleAt: start.Add(time.Hour), ConsecutiveFails: 2}, start.Add(time.Hour), HealthFailing, time.Hour},

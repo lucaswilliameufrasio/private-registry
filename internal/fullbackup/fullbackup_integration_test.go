@@ -264,7 +264,11 @@ func TestSQLiteBackupVerifyRestore(t *testing.T) {
 	}
 
 	// A tampered object is caught by verification.
-	key := "registry/backups/objects/" + workspace + "/" + digest(contents[1]) + ".age"
+	fingerprint, err := fullbackup.RecipientFingerprint(identity.Recipient())
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := "registry/backups/objects/" + fingerprint + "/" + workspace + "/" + digest(contents[1]) + ".age"
 	if _, err := client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(bucket.Name), Key: aws.String(key), Body: strings.NewReader("tampered")}); err != nil {
 		t.Fatal(err)
 	}

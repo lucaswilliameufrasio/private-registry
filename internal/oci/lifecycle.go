@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
 
 	"private-registry/internal/repositories"
@@ -39,6 +40,7 @@ var quotaSources = []struct{ table, expression, condition string }{
 	{"registry_pub_reservations", "tarball_size", " AND status IN ('reserved', 'uploading', 'uploaded') AND NOT EXISTS (SELECT 1 FROM registry_pub_publications p WHERE p.reservation_id = registry_pub_reservations.reservation_id)"},
 	{"registry_oci_blobs", "size_bytes", ""},
 	{"registry_oci_manifests", "LENGTH(content)", ""},
+	{"registry_oci_reviews", "LENGTH(content)", " AND status = 'pending'"},
 }
 
 // checkQuota runs inside the write-token transaction, under the shared
@@ -50,6 +52,7 @@ func (s *Service) checkQuota(ctx context.Context, tx *sql.Tx, workspace, reposit
 	if err := tx.QueryRowContext(ctx, query, workspace, repository).Scan(&workspaceLimit, &repositoryLimit); err != nil {
 		return ErrUnavailable
 	}
+	now := time.Now().UTC().UnixMilli()
 	for _, limit := range []struct {
 		value      sql.NullInt64
 		repository bool
@@ -62,7 +65,7 @@ func (s *Service) checkQuota(ctx context.Context, tx *sql.Tx, workspace, reposit
 		}
 		remaining := limit.value.Int64 - size
 		for _, source := range quotaSources {
-			isOCI := source.table == "registry_oci_blobs" || source.table == "registry_oci_manifests"
+			isOCI := source.table == "registry_oci_blobs" || source.table == "registry_oci_manifests" || source.table == "registry_oci_reviews"
 			if limit.repository && !isOCI {
 				continue
 			}
@@ -71,6 +74,12 @@ func (s *Service) checkQuota(ctx context.Context, tx *sql.Tx, workspace, reposit
 			if limit.repository {
 				query += ` AND repository_id = ` + s.bind(2)
 				args = append(args, repository)
+			}
+			// Expired, unfinished reservations release their quota even when
+			// no maintenance worker has reconciled the row yet.
+			if strings.HasSuffix(source.table, "_reservations") {
+				query += ` AND (status = 'uploaded' OR expires_at_ms > ` + s.bind(len(args)+1) + `)`
+				args = append(args, now)
 			}
 			var used int64
 			if err := tx.QueryRowContext(ctx, query, args...).Scan(&used); err != nil || used < 0 {
@@ -224,28 +233,31 @@ func (s *Service) DeleteManifest(ctx context.Context, actor, workspace, reposito
 // CollectUnreferencedBlobs drops blob membership that no manifest of the same
 // repository references and that is older than grace. The grace period
 // protects pushes in progress, which upload blobs before their manifest. It
-// frees quota and access only: the stored object is not deleted, because it
-// may be shared with other formats in the workspace and deleting it safely
-// needs leases that do not exist yet.
+// runs under the publication coordination lock so a push cannot verify a blob
+// and insert its manifest reference while the collector removes the blob.
+// A repository with a pending review keeps its old blobs: the review document
+// is not a manifest yet, so its references are not recorded anywhere the
+// collector can see. This frees quota and access only: the stored object is not
+// deleted, because it may be shared with other formats in the workspace and
+// deleting it safely needs leases that do not exist yet.
 func (s *Service) CollectUnreferencedBlobs(ctx context.Context, now time.Time, grace time.Duration) (int64, error) {
 	if s == nil || ctx == nil || grace < time.Minute {
 		return 0, errors.New("OCI blob collection parameters are invalid")
 	}
 	cutoff := now.Add(-grace).UTC().UnixMilli()
-	tx, err := s.db.BeginTx(ctx, nil)
+	var removed int64
+	err := s.repos.WithInstallationWriteTransaction(ctx, func(tx *sql.Tx) error {
+		result, err := tx.ExecContext(ctx, `DELETE FROM registry_oci_blobs WHERE created_at_ms < `+s.bind(1)+` AND NOT EXISTS (SELECT 1 FROM registry_oci_manifest_references AS r WHERE r.repository_id = registry_oci_blobs.repository_id AND r.referenced_digest = registry_oci_blobs.digest AND r.kind = 'blob') AND NOT EXISTS (SELECT 1 FROM registry_oci_reviews AS v WHERE v.repository_id = registry_oci_blobs.repository_id AND v.status = 'pending')`, cutoff)
+		if err != nil {
+			return ErrUnavailable
+		}
+		removed, err = result.RowsAffected()
+		if err != nil {
+			return ErrUnavailable
+		}
+		return nil
+	})
 	if err != nil {
-		return 0, ErrUnavailable
-	}
-	defer func() { _ = tx.Rollback() }()
-	result, err := tx.ExecContext(ctx, `DELETE FROM registry_oci_blobs WHERE created_at_ms < `+s.bind(1)+` AND NOT EXISTS (SELECT 1 FROM registry_oci_manifest_references AS r WHERE r.repository_id = registry_oci_blobs.repository_id AND r.referenced_digest = registry_oci_blobs.digest AND r.kind = 'blob')`, cutoff)
-	if err != nil {
-		return 0, ErrUnavailable
-	}
-	removed, err := result.RowsAffected()
-	if err != nil {
-		return 0, ErrUnavailable
-	}
-	if err := tx.Commit(); err != nil {
 		return 0, ErrUnavailable
 	}
 	return removed, nil

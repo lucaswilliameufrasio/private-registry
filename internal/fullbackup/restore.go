@@ -14,6 +14,7 @@ import (
 
 	"filippo.io/age"
 	"private-registry/internal/config"
+	"private-registry/internal/objectmaint"
 	"private-registry/internal/storage"
 )
 
@@ -97,7 +98,7 @@ func Verify(ctx context.Context, bucket Bucket, identity age.Identity, id, stagi
 		return VerifyReport{}, errors.New("backup manifest names an unknown database driver")
 	}
 	for key, size := range listed {
-		if err := verifyObject(ctx, bucket, identity, key, size, io.Discard); err != nil {
+		if err := verifyObject(ctx, bucket, identity, manifest.RecipientFingerprint, key, size, io.Discard); err != nil {
 			return VerifyReport{}, err
 		}
 	}
@@ -172,9 +173,9 @@ func fetchDatabase(ctx context.Context, bucket Bucket, identity age.Identity, id
 	return manifest, plaintext.Name(), cleanup, nil
 }
 
-func verifyObject(ctx context.Context, bucket Bucket, identity age.Identity, key storage.ObjectKey, size int64, destination io.Writer) error {
+func verifyObject(ctx context.Context, bucket Bucket, identity age.Identity, fingerprint string, key storage.ObjectKey, size int64, destination io.Writer) error {
 	var encrypted bytes.Buffer
-	if err := bucket.get(ctx, bucket.key("objects", key.WorkspaceID, key.SHA256+".age"), size+size/8+4096, &encrypted); err != nil {
+	if err := bucket.get(ctx, bucket.objectKey(fingerprint, key), size+size/8+4096, &encrypted); err != nil {
 		return fmt.Errorf("backup object %s/%s could not be downloaded: %w", key.WorkspaceID, key.SHA256, err)
 	}
 	reader, err := age.Decrypt(&encrypted, identity)
@@ -242,10 +243,53 @@ func Restore(ctx context.Context, options RestoreOptions) (RestoreReport, error)
 		}
 	}
 	report := RestoreReport{ID: manifest.ID}
+	listed := make(map[storage.ObjectKey]struct{}, len(manifest.Objects))
+	for _, object := range manifest.Objects {
+		key, _ := storage.NewObjectKey(object.WorkspaceID, object.SHA256)
+		listed[key] = struct{}{}
+	}
+	// The manifest is not signed, so its object list alone cannot prove that
+	// the database it describes has every object it needs. Read the references
+	// from the authenticated dump before installing it, whenever its schema is
+	// the one this build knows. Other schemas are left to the schema check that
+	// serve performs.
+	if options.Driver == config.SQLite {
+		db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(plaintextPath)+"?mode=ro&immutable=1")
+		if err != nil {
+			return report, errors.New("backed-up database could not be opened")
+		}
+		known, knownErr := knownSchema(ctx, db)
+		var installation string
+		var referenced map[storage.ObjectKey]struct{}
+		var readErr, closeErr error
+		if knownErr == nil && known {
+			installation, referenced, readErr = readInstallation(ctx, db, config.SQLite)
+		}
+		closeErr = db.Close()
+		if knownErr != nil {
+			return report, knownErr
+		}
+		if readErr != nil {
+			return report, readErr
+		}
+		if closeErr != nil {
+			return report, errors.New("backed-up database could not be closed")
+		}
+		if known {
+			if installation != manifest.InstallationID {
+				return report, errors.New("backed-up database belongs to another installation than its manifest says")
+			}
+			for key := range referenced {
+				if _, ok := listed[key]; !ok {
+					return report, fmt.Errorf("backed-up database references object %s/%s that the backup does not contain", key.WorkspaceID, key.SHA256)
+				}
+			}
+		}
+	}
 	for _, object := range manifest.Objects {
 		key, _ := storage.NewObjectKey(object.WorkspaceID, object.SHA256)
 		var plaintext bytes.Buffer
-		if err := verifyObject(ctx, options.Bucket, options.Identity, key, object.Size, &plaintext); err != nil {
+		if err := verifyObject(ctx, options.Bucket, options.Identity, manifest.RecipientFingerprint, key, object.Size, &plaintext); err != nil {
 			return report, err
 		}
 		written, err := options.Store.Put(ctx, key.WorkspaceID, &plaintext, object.Size)
@@ -289,8 +333,40 @@ func Restore(ctx context.Context, options RestoreOptions) (RestoreReport, error)
 		if err := postgresTool(ctx, options.PgRestore, options.DSN, io.Discard, dump, "--no-owner", "--no-acl", "--single-transaction", "--exit-on-error", "--dbname="+name); err != nil {
 			return report, err
 		}
+		// PostgreSQL cannot be inspected without restoring its dump, so the
+		// reference check runs after pg_restore committed. It still refuses to
+		// report success for a database that names a missing object.
+		known, knownErr := knownSchema(ctx, options.DB)
+		if knownErr != nil {
+			return report, knownErr
+		}
+		if known {
+			installation, referenced, err := readInstallation(ctx, options.DB, config.Postgres)
+			if err != nil {
+				return report, err
+			}
+			if installation != manifest.InstallationID {
+				return report, errors.New("backed-up database belongs to another installation than its manifest says")
+			}
+			for key := range referenced {
+				if _, ok := listed[key]; !ok {
+					return report, fmt.Errorf("backed-up database references object %s/%s that the backup does not contain", key.WorkspaceID, key.SHA256)
+				}
+			}
+		}
 	}
 	return report, nil
+}
+
+// knownSchema reports whether db holds the schema version whose object
+// references objectmaint can enumerate. The manifest's own schema field is
+// not trusted for this decision.
+func knownSchema(ctx context.Context, db *sql.DB) (bool, error) {
+	var version int64
+	if err := db.QueryRowContext(ctx, `SELECT COALESCE(MAX(version_id), 0) FROM registry_migration_checksums`).Scan(&version); err != nil {
+		return false, errors.New("backed-up database schema could not be read")
+	}
+	return version == objectmaint.KnownSchemaVersion, nil
 }
 
 func copyFile(source, destination string) error {

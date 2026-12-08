@@ -215,6 +215,7 @@ func (s *ReservationService) checkQuota(ctx context.Context, tx *sql.Tx, workspa
 	if err := tx.QueryRowContext(ctx, query, workspace, repository).Scan(&workspaceLimit, &repositoryLimit); err != nil {
 		return errors.New("Cargo quota policy could not be read")
 	}
+	now := time.Now().UTC().UnixMilli()
 	for _, limit := range []struct {
 		value      sql.NullInt64
 		repository bool
@@ -247,6 +248,10 @@ func (s *ReservationService) checkQuota(ctx context.Context, tx *sql.Tx, workspa
 			if limit.repository {
 				query += ` AND repository_id = ` + s.bind(2)
 				args = append(args, repository)
+			}
+			if strings.HasSuffix(source.table, "_reservations") {
+				query += ` AND (status = 'uploaded' OR expires_at_ms > ` + s.bind(len(args)+1) + `)`
+				args = append(args, now)
 			}
 			var used int64
 			if err := tx.QueryRowContext(ctx, query, args...).Scan(&used); err != nil || used < 0 {

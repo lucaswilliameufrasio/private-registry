@@ -66,7 +66,7 @@ export REGISTRY_S3_DNS_SERVER=1.1.1.1:53                       # obrigatório pa
 - Os arquivos de credencial precisam ser do usuário do processo, modo `0600`/`0400`, sem symlink. Nada é lido de variáveis `AWS_*`.
 - A saída só alcança o endpoint configurado, nos CIDRs configurados. Você precisa informar as redes do provedor; sem elas o servidor não sobe.
 - Todos os formatos passam a guardar os bytes no bucket. **Continuam em disco local:** o banco SQLite, `<data>/s3-staging` (cada leitura e escrita baixa/gera o objeto inteiro ali para verificar o SHA-256) e os stagings de upload dos formatos. Reserve disco para isso: o teto do staging S3 é `(2 × 1 GiB + 1) × REGISTRY_S3_MAX_CONCURRENT` (default 8).
-- Para migrar uma instância que já tem dados em filesystem: pare o `serve`, configure as variáveis acima e rode `registry migrate-objects` (verificado, repetível, não apaga a cópia local). Depois suba o `serve` e, quando estiver satisfeito, remova `<data>/object-store`. Ver [ADR 0047](adr/0047-offline-object-maintenance.md).
+- Para migrar uma instância que já tem dados em filesystem: pare **todas** as instâncias do `serve` que compartilham o banco ou o bucket, configure as variáveis acima e rode `registry migrate-objects` (verificado, repetível, não apaga a cópia local). Depois suba o `serve` e, quando estiver satisfeito, remova `<data>/object-store`. O lock de instância é local ao diretório de dados e não coordena com outras instâncias; ver [ADR 0047](adr/0047-offline-object-maintenance.md).
 - Antes de confiar num provedor, valide nele: escrita condicional `If-None-Match: *` em `PutObject` (nenhum provedor foi verificado aqui; um que ignore a condição enfraquece a imutabilidade para quem tem escrita no bucket), objetos próximos de 1 GiB dentro do limite de 2 minutos por requisição, e comportamento sob falha.
 
 ### Login via Muira (opcional)
@@ -120,7 +120,7 @@ Cada pessoa confirma o próprio e-mail em **Conta** na interface (ou `PUT /api/v
 
 ### Liberando espaço
 
-A coleta OCI e as expirações só removem referências. Para apagar de fato os objetos que nada referencia, numa janela de manutenção com o `serve` parado: `registry collect-objects` (só relata) e depois `registry collect-objects --apply`. Objetos com menos de 24 h e qualquer objeto ainda referenciado são mantidos.
+A coleta OCI e as expirações só removem referências. Para apagar de fato os objetos que nada referencia, numa janela de manutenção com **todas** as instâncias do `serve` paradas (o lock de instância é local ao diretório de dados e não coordena com outras instâncias que compartilhem o banco ou o bucket): `registry collect-objects` (só relata) e depois `registry collect-objects --apply`. Objetos com menos de 24 h e qualquer objeto ainda referenciado são mantidos.
 
 ### Backups
 

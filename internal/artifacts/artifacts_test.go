@@ -524,6 +524,48 @@ func TestGenericArtifactRejectsIncompleteAndExpiredUploads(t *testing.T) {
 	}
 }
 
+func TestGenericArtifactPublishRequiresEveryDeclaredPath(t *testing.T) {
+	fixture := newArtifactFixture(t)
+	ctx := context.Background()
+	publisherID := fixture.userIDs["publisher"]
+
+	complete := startFixtureUpload(t, fixture, publisherID, "declared", "v1", "one.bin", []byte("one"))
+	if _, err := fixture.service.ReceiveUpload(ctx, publisherID, fixture.workspaceID, fixture.repositoryID,
+		complete.ID, bytes.NewReader([]byte("one"))); err != nil {
+		t.Fatal("receive complete upload:", err)
+	}
+	abandoned := startFixtureUpload(t, fixture, publisherID, "declared", "v1", "two.bin", []byte("two"))
+	if _, err := fixture.db.ExecContext(ctx,
+		"UPDATE registry_generic_upload_sessions SET expires_at = ? WHERE upload_session_id = ?",
+		time.Now().UTC().Add(-time.Minute).Format(time.RFC3339Nano), abandoned.ID); err != nil {
+		t.Fatal("expire upload session:", err)
+	}
+	if _, err := fixture.service.Publish(ctx, publisherID, fixture.workspaceID, fixture.repositoryID,
+		complete.ArtifactVersionID); !errors.Is(err, ErrVersionIncomplete) {
+		t.Fatalf("publish with expired declared path error = %v; want ErrVersionIncomplete", err)
+	}
+
+	retry := startFixtureUpload(t, fixture, publisherID, "declared", "v1", "two.bin", []byte("two"))
+	if retry.ArtifactVersionID != complete.ArtifactVersionID {
+		t.Fatalf("retry version = %s; want %s", retry.ArtifactVersionID, complete.ArtifactVersionID)
+	}
+	if _, err := fixture.service.Publish(ctx, publisherID, fixture.workspaceID, fixture.repositoryID,
+		complete.ArtifactVersionID); !errors.Is(err, ErrVersionIncomplete) {
+		t.Fatalf("publish with retried but unreceived path error = %v; want ErrVersionIncomplete", err)
+	}
+	if _, err := fixture.service.ReceiveUpload(ctx, publisherID, fixture.workspaceID, fixture.repositoryID,
+		retry.ID, bytes.NewReader([]byte("two"))); err != nil {
+		t.Fatal("receive retried upload:", err)
+	}
+	version, err := fixture.service.Publish(ctx, publisherID, fixture.workspaceID, fixture.repositoryID, complete.ArtifactVersionID)
+	if err != nil {
+		t.Fatal("publish after declared paths complete:", err)
+	}
+	if len(version.Files) != 2 {
+		t.Fatalf("published files = %d; want 2", len(version.Files))
+	}
+}
+
 func TestGenericArtifactPublishesZeroByteFile(t *testing.T) {
 	fixture := newArtifactFixture(t)
 	ctx := context.Background()

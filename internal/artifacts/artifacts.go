@@ -540,6 +540,19 @@ func (s *Service) Publish(
 			if activeReceiving {
 				return ErrVersionIncomplete
 			}
+			var incompleteDeclaredPaths bool
+			query = `SELECT EXISTS (
+				SELECT 1 FROM registry_generic_upload_sessions
+				WHERE artifact_version_id = ` + bind(s.driver, 1) + `
+				GROUP BY lower(path)
+				HAVING SUM(CASE WHEN status = 'uploaded' THEN 1 ELSE 0 END) = 0
+			)`
+			if err := tx.QueryRowContext(ctx, query, artifactVersionID).Scan(&incompleteDeclaredPaths); err != nil {
+				return errors.New("artifact declared upload completion state could not be checked")
+			}
+			if incompleteDeclaredPaths {
+				return ErrVersionIncomplete
+			}
 			var uploadedCount int
 			query = `SELECT count(*) FROM registry_generic_upload_sessions
 				WHERE artifact_version_id = ` + bind(s.driver, 1) + ` AND status = 'uploaded'`
