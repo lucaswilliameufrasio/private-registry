@@ -348,10 +348,14 @@ func (s *Service) FinishPasskeyLogin(ctx context.Context, sealed string, request
 		return sessions.Credentials{}, ErrUnavailable
 	}
 	id := base64.RawURLEncoding.EncodeToString(credential.ID)
-	result, err := s.db.ExecContext(ctx, `UPDATE registry_webauthn_credentials SET credential = `+bind(s.driver, 1)+`, sign_count = `+bind(s.driver, 2)+`, last_used_at_ms = `+bind(s.driver, 3)+` WHERE credential_id = `+bind(s.driver, 4)+` AND user_id = `+bind(s.driver, 5), encoded, int64(credential.Authenticator.SignCount), time.Now().UTC().UnixMilli(), id, resolved.id.String())
+	result, err := s.db.ExecContext(ctx, `UPDATE registry_webauthn_credentials SET credential = `+bind(s.driver, 1)+`, sign_count = `+bind(s.driver, 2)+`, last_used_at_ms = `+bind(s.driver, 3)+` WHERE credential_id = `+bind(s.driver, 4)+` AND user_id = `+bind(s.driver, 5)+` AND sign_count <= `+bind(s.driver, 6), encoded, int64(credential.Authenticator.SignCount), time.Now().UTC().UnixMilli(), id, resolved.id.String(), int64(credential.Authenticator.SignCount))
 	if err != nil {
 		return sessions.Credentials{}, ErrUnavailable
 	}
+	// The update is a compare-and-swap on the counter read during verification.
+	// A concurrent assertion that persisted a newer counter must not be rolled
+	// back by this one, which would let an already observed counter be accepted
+	// again.
 	if changed, _ := result.RowsAffected(); changed != 1 {
 		return sessions.Credentials{}, ErrPasskeyRejected
 	}
