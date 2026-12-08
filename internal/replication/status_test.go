@@ -16,6 +16,7 @@ func TestStatusEvaluate(t *testing.T) {
 		lag    time.Duration
 	}{
 		{"nothing uploaded yet", Status{StartedAt: start, Interval: interval}, start.Add(10 * time.Second), HealthPending, 10 * time.Second},
+		{"first capture never completes", Status{StartedAt: start, Interval: interval}, start.Add(2 * time.Minute), HealthLagging, 2 * time.Minute},
 		{"just synced", Status{StartedAt: start, Interval: interval, LastSyncedAt: start.Add(time.Second), LastCycleAt: start.Add(time.Second)}, start.Add(11 * time.Second), HealthCurrent, 10 * time.Second},
 		// An idle database keeps the bucket current without new uploads.
 		{"idle after sync", Status{StartedAt: start, Interval: interval, LastSyncedAt: start, LastCycleAt: start.Add(time.Hour), LastIdleAt: start.Add(time.Hour)}, start.Add(time.Hour + 5*time.Second), HealthCurrent, 5 * time.Second},

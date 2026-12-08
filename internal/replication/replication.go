@@ -99,7 +99,14 @@ func (s Status) Evaluate(now time.Time) (Health, time.Duration) {
 	}
 	reference := s.LastCurrentAt()
 	if reference.IsZero() {
-		return HealthPending, now.Sub(s.StartedAt)
+		// A bucket that was never updated is pending only while the first
+		// capture is plausibly still running. Past the same three-interval
+		// threshold used after a sync, it is lagging.
+		lag := now.Sub(s.StartedAt)
+		if s.Interval > 0 && lag > 3*s.Interval {
+			return HealthLagging, lag
+		}
+		return HealthPending, lag
 	}
 	lag := now.Sub(reference)
 	if s.Interval > 0 && lag > 3*s.Interval {
