@@ -186,3 +186,28 @@ func TestRunInitMasterKeyCreatesPrivateKeyWithoutDatabase(t *testing.T) {
 		t.Fatalf("expected existing key to be preserved, got %v", err)
 	}
 }
+
+func TestRequireObjectStoreDirectoryFollowsSymlinks(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "real-object-store")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "object-store")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := requireObjectStoreDirectory(link); err != nil {
+		t.Fatalf("symlinked object store rejected: %v", err)
+	}
+	file := filepath.Join(root, "not-a-directory")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := requireObjectStoreDirectory(file); err == nil {
+		t.Fatal("regular file accepted as the object store")
+	}
+	if err := requireObjectStoreDirectory(filepath.Join(root, "missing")); err == nil {
+		t.Fatal("missing object store accepted")
+	}
+}

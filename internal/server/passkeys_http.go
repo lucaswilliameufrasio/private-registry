@@ -30,6 +30,8 @@ func (h *authHTTP) registerPasskeyRoutes(router chi.Router) {
 
 func writePasskeyError(response http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, auth.ErrPasskeyFactorExists):
+		writeAPIError(response, http.StatusForbidden, "mfa_required")
 	case errors.Is(err, auth.ErrPasskeyRejected):
 		writeAPIError(response, http.StatusUnauthorized, "authentication_failed")
 	case errors.Is(err, auth.ErrPasskeyLimit):
@@ -121,7 +123,7 @@ func (h *authHTTP) finishPasskeyRegistration(response http.ResponseWriter, reque
 		return
 	}
 	request.Body = http.MaxBytesReader(response, request.Body, 64<<10)
-	passkey, err := h.service.FinishPasskeyRegistration(request.Context(), session.UserID, sealed, request)
+	passkey, err := h.service.FinishPasskeyRegistration(request.Context(), session.UserID, sealed, request, session.Level == sessions.LevelStandard)
 	if err != nil {
 		writePasskeyError(response, err)
 		return

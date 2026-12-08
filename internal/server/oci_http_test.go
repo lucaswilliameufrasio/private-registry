@@ -618,6 +618,36 @@ func TestOCIUsageCountsAgainstTheWorkspaceQuota(t *testing.T) {
 	}
 }
 
+// A pending OCI review reserves the manifest document, so generic uploads in
+// the same workspace must see that reservation too.
+func TestOCIPendingReviewCountsAgainstTheWorkspaceQuota(t *testing.T) {
+	f := newOCIHTTPFixture(t)
+	ctx := context.Background()
+	limit := int64(300)
+	if _, err := f.repositoryService.SetLogicalQuotaPolicy(ctx, f.owner, f.workspace, "", 0, &limit); err != nil {
+		t.Fatal(err)
+	}
+	f.pushBlob(t, f.repository, f.write, bytes.Repeat([]byte("o"), 200))
+	if _, err := f.db.ExecContext(ctx, `INSERT INTO registry_oci_reviews
+		(review_id, repository_id, workspace_id, digest, media_type, content, image_name, tag, status, submitted_by, submitted_at_ms)
+		VALUES (?, ?, ?, ?, 'application/vnd.oci.image.manifest.v1+json', ?, 'app', 'v1', 'pending', ?, ?)`,
+		uuid.NewString(), f.repository, f.workspace, "sha256:"+strings.Repeat("c", 64), bytes.Repeat([]byte("r"), 200), f.owner, time.Now().UTC().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	generic, err := f.repositoryService.Create(ctx, f.owner, f.workspace, "review-files", "Files")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.repositoryService.GrantRepositoryRole(ctx, f.owner, f.workspace, generic.ID, f.owner, repositories.GrantPublisher); err != nil {
+		t.Fatal(err)
+	}
+	content := bytes.Repeat([]byte("g"), 50)
+	_, err = f.artifactService.StartUpload(ctx, f.owner, f.workspace, generic.ID, artifacts.StartUploadRequest{Collection: "tools", Version: "1.0.0", Path: "tool.bin", ContentType: "application/octet-stream", Size: 50, SHA256: strings.TrimPrefix(ociDigest(content), "sha256:")})
+	if !errors.Is(err, artifacts.ErrLogicalQuotaExceeded) {
+		t.Fatalf("generic upload ignored the pending OCI review: %v", err)
+	}
+}
+
 func TestOCIReviewThroughTheProtocol(t *testing.T) {
 	f := newOCIHTTPFixture(t)
 	ctx := context.Background()

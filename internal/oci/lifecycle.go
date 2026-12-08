@@ -31,7 +31,7 @@ type Policy struct {
 var quotaSources = []struct{ table, expression, condition string }{
 	{"registry_generic_upload_sessions", "expected_size", " AND status IN ('receiving', 'uploading', 'uploaded', 'published')"},
 	{"registry_go_module_versions", "zip_size + LENGTH(mod_bytes)", ""},
-	{"registry_go_upload_sessions", "zip_size + LENGTH(mod_bytes)", " AND status IN ('receiving', 'uploading', 'uploaded')"},
+	{"registry_go_upload_sessions", "zip_size + LENGTH(mod_bytes)", " AND status IN ('receiving', 'uploading', 'uploaded') AND recovery_invalidated = 0"},
 	{"registry_cargo_versions", "archive_size", ""},
 	{"registry_cargo_reservations", "archive_size", " AND status IN ('reserved', 'uploading', 'uploaded') AND NOT EXISTS (SELECT 1 FROM registry_cargo_publications p WHERE p.reservation_id = registry_cargo_reservations.reservation_id)"},
 	{"registry_npm_versions", "tarball_size", ""},

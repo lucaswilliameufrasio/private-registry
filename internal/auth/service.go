@@ -71,10 +71,12 @@ type accountRecord struct {
 // credentialSnapshot records the primary-factor state observed when a sign-in
 // attempt started. A session is only issued while the same credential and
 // factor state is still current, so a concurrent recovery that changes the
-// password or removes the second factor wins over the in-flight attempt.
+// password, removes the second factor or registers the first passkey wins over
+// the in-flight attempt.
 type credentialSnapshot struct {
 	passwordChangedAt string
 	hasFactor         bool
+	hasPasskey        bool
 }
 
 type Service struct {
@@ -192,24 +194,37 @@ func (s *Service) Login(ctx context.Context, loginName string, passwordValue []b
 		return Result{}, ErrPasskeyRequired
 	}
 
-	return s.issuePrimarySession(ctx, account.userID, account.requiresMFA, &account.passwordChangedAt)
+	return s.issuePrimarySession(ctx, account.userID, account.requiresMFA, &account.passwordChangedAt, &account.hasPasskey)
 }
 
 // issuePrimarySession applies the local MFA policy after a primary factor
 // (local password or a verified external identity) succeeded. An external
 // provider never satisfies or bypasses the local second factor. For a local
-// password, priorPasswordChangedAt is the value read with the verified hash;
-// external identities pass nil and the current value is captured now.
-func (s *Service) issuePrimarySession(ctx context.Context, userID string, requiresMFA bool, priorPasswordChangedAt *string) (Result, error) {
+// password, the prior values are those read with the verified hash; external
+// identities pass nil and the current values are captured now.
+//
+// A passkey-only account never receives a session from a primary factor that
+// did not use the passkey, including the federated Muira sign-in: the caller
+// must complete the discoverable passkey ceremony instead.
+func (s *Service) issuePrimarySession(ctx context.Context, userID string, requiresMFA bool, priorPasswordChangedAt *string, priorHasPasskey *bool) (Result, error) {
 	hasFactor, err := s.mfa.HasActiveFactor(ctx, userID)
 	if err != nil {
 		return Result{}, ErrUnavailable
+	}
+	hasPasskey := false
+	if priorHasPasskey != nil {
+		hasPasskey = *priorHasPasskey
+	} else if hasPasskey, err = s.hasPasskey(ctx, userID); err != nil {
+		return Result{}, ErrUnavailable
+	}
+	if hasPasskey && !hasFactor {
+		return Result{}, ErrPasskeyRequired
 	}
 	passwordChangedAt, err := s.expectedPasswordChangedAt(ctx, userID, priorPasswordChangedAt)
 	if err != nil {
 		return Result{}, ErrUnavailable
 	}
-	guard := s.credentialUnchangedGuard(userID, credentialSnapshot{passwordChangedAt: passwordChangedAt, hasFactor: hasFactor})
+	guard := s.credentialUnchangedGuard(userID, credentialSnapshot{passwordChangedAt: passwordChangedAt, hasFactor: hasFactor, hasPasskey: hasPasskey})
 	if requiresMFA || hasFactor {
 		level := sessions.LevelMFAChallenge
 		stage := StageMFAChallenge
@@ -262,13 +277,15 @@ func (s *Service) credentialUnchangedGuard(userID string, expected credentialSna
 	return func(ctx context.Context, tx *sql.Tx) error {
 		query := `SELECT COALESCE((SELECT password_changed_at FROM registry_local_credentials WHERE user_id = ` + bind(s.driver, 1) + `), ''), EXISTS (
 			SELECT 1 FROM registry_totp_credentials WHERE user_id = ` + bind(s.driver, 2) + ` AND status = 'active'
+		), EXISTS (
+			SELECT 1 FROM registry_webauthn_credentials WHERE user_id = ` + bind(s.driver, 3) + `
 		)`
 		var passwordChangedAt string
-		var hasFactor bool
-		if err := tx.QueryRowContext(ctx, query, userID, userID).Scan(&passwordChangedAt, &hasFactor); err != nil {
+		var hasFactor, hasPasskey bool
+		if err := tx.QueryRowContext(ctx, query, userID, userID, userID).Scan(&passwordChangedAt, &hasFactor, &hasPasskey); err != nil {
 			return ErrUnavailable
 		}
-		if passwordChangedAt != expected.passwordChangedAt || hasFactor != expected.hasFactor {
+		if passwordChangedAt != expected.passwordChangedAt || hasFactor != expected.hasFactor || hasPasskey != expected.hasPasskey {
 			return ErrRejected
 		}
 		return nil

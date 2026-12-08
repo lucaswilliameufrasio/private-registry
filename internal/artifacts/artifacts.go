@@ -444,6 +444,74 @@ func (s *Service) ReceiveUpload(
 	return session, nil
 }
 
+// CancelUpload removes an upload declaration that the publisher no longer
+// intends to deliver, for example a path declared by mistake. Publication
+// still refuses a version while a declaration is active; without this
+// subject to delivery; without this operation an expired declaration would
+// block the version permanently. Only declarations that were not successfully
+// delivered can be removed.
+func (s *Service) CancelUpload(
+	ctx context.Context,
+	actorUserID string,
+	workspaceID string,
+	repositoryID string,
+	uploadSessionID string,
+) error {
+	if s == nil || ctx == nil {
+		return errors.New("artifact upload service is unavailable")
+	}
+	actorID, err := parseID(actorUserID, repositories.ErrUnauthenticated)
+	if err != nil {
+		return repositories.ErrUnauthenticated
+	}
+	workspaceID, err = parseID(workspaceID, repositories.ErrInvalidWorkspaceID)
+	if err != nil {
+		return repositories.ErrInvalidWorkspaceID
+	}
+	repositoryID, err = parseID(repositoryID, repositories.ErrInvalidRepositoryID)
+	if err != nil {
+		return repositories.ErrInvalidRepositoryID
+	}
+	uploadSessionID, err = parseID(uploadSessionID, ErrUploadNotFound)
+	if err != nil {
+		return ErrUploadNotFound
+	}
+	return s.repositories.WithRepositoryGrantTransaction(
+		ctx, actorID, workspaceID, repositoryID, repositories.GrantPublisher,
+		func(tx *sql.Tx) error {
+			var status, createdBy string
+			query := `SELECT status, created_by FROM registry_generic_upload_sessions
+				WHERE upload_session_id = ` + bind(s.driver, 1) + `
+					AND workspace_id = ` + bind(s.driver, 2) + `
+					AND repository_id = ` + bind(s.driver, 3)
+			if err := tx.QueryRowContext(ctx, query, uploadSessionID, workspaceID, repositoryID).Scan(&status, &createdBy); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return ErrUploadNotFound
+				}
+				return errors.New("artifact upload declaration could not be read")
+			}
+			if createdBy != actorID {
+				return ErrUploadNotFound
+			}
+			switch status {
+			case "receiving", "expired", "rejected":
+			default:
+				return ErrUploadStateConflict
+			}
+			deleteQuery := `DELETE FROM registry_generic_upload_sessions
+				WHERE upload_session_id = ` + bind(s.driver, 1) + ` AND status IN ('receiving', 'expired', 'rejected')`
+			result, err := tx.ExecContext(ctx, deleteQuery, uploadSessionID)
+			if err != nil {
+				return errors.New("artifact upload declaration could not be removed")
+			}
+			if removed, err := result.RowsAffected(); err != nil || removed != 1 {
+				return ErrUploadStateConflict
+			}
+			return recordAudit(ctx, tx, s.driver, actorID, "artifact.generic.upload.cancelled", "upload_session", uploadSessionID)
+		},
+	)
+}
+
 func (s *Service) Publish(
 	ctx context.Context,
 	actorUserID string,

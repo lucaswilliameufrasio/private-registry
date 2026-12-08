@@ -19,6 +19,7 @@ import (
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/webauthn"
 	"github.com/google/uuid"
+	"private-registry/internal/config"
 	"private-registry/internal/sessions"
 )
 
@@ -33,6 +34,10 @@ var (
 	ErrPasskeyRejected  = errors.New("passkey was rejected")
 	ErrPasskeyLimit     = errors.New("account already holds the maximum number of passkeys")
 	ErrPasskeyUnknown   = errors.New("passkey is unknown")
+	// ErrPasskeyFactorExists means a standard session tried to add another
+	// factor after the account already had one; only a recent MFA session may
+	// change or add a second factor.
+	ErrPasskeyFactorExists = errors.New("account already has a second factor")
 )
 
 // Passkey is the stored metadata of one credential.
@@ -199,7 +204,10 @@ func (s *Service) BeginPasskeyRegistration(ctx context.Context, userID, name str
 
 // FinishPasskeyRegistration verifies the authenticator's response and stores
 // the credential. userID must be the account of the current session.
-func (s *Service) FinishPasskeyRegistration(ctx context.Context, userID, sealed string, request *http.Request) (Passkey, error) {
+// firstFactorOnly restricts the write to accounts that still have no TOTP or
+// passkey, checked inside the transaction that inserts the credential, so two
+// standard sessions cannot both add the first factor.
+func (s *Service) FinishPasskeyRegistration(ctx context.Context, userID, sealed string, request *http.Request, firstFactorOnly bool) (Passkey, error) {
 	if !s.PasskeysEnabled() {
 		return Passkey{}, ErrPasskeysDisabled
 	}
@@ -222,6 +230,23 @@ func (s *Service) FinishPasskeyRegistration(ctx context.Context, userID, sealed 
 	id := base64.RawURLEncoding.EncodeToString(credential.ID)
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	err = s.withTransaction(ctx, func(tx *sql.Tx) error {
+		if err := s.lockPasskeyAccount(ctx, tx, userID); err != nil {
+			return err
+		}
+		if firstFactorOnly {
+			var hasFactor bool
+			query := `SELECT EXISTS (
+				SELECT 1 FROM registry_totp_credentials WHERE user_id = ` + bind(s.driver, 1) + ` AND status = 'active'
+			) OR EXISTS (
+				SELECT 1 FROM registry_webauthn_credentials WHERE user_id = ` + bind(s.driver, 2) + `
+			)`
+			if err := tx.QueryRowContext(ctx, query, userID, userID).Scan(&hasFactor); err != nil {
+				return ErrUnavailable
+			}
+			if hasFactor {
+				return ErrPasskeyFactorExists
+			}
+		}
 		var count int
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM registry_webauthn_credentials WHERE user_id = `+bind(s.driver, 1), userID).Scan(&count); err != nil {
 			return ErrUnavailable
@@ -242,6 +267,19 @@ func (s *Service) FinishPasskeyRegistration(ctx context.Context, userID, sealed 
 		return Passkey{}, err
 	}
 	return Passkey{ID: id, Name: ceremony.Name, CreatedAt: now}, nil
+}
+
+// lockPasskeyAccount serializes passkey writes for one account. SQLite already
+// holds the installation write reservation; Postgres locks the account row.
+func (s *Service) lockPasskeyAccount(ctx context.Context, tx *sql.Tx, userID string) error {
+	if s.driver != config.Postgres {
+		return nil
+	}
+	var locked string
+	if err := tx.QueryRowContext(ctx, `SELECT user_id FROM registry_users WHERE user_id = $1 FOR UPDATE`, userID).Scan(&locked); err != nil {
+		return ErrUnavailable
+	}
+	return nil
 }
 
 // BeginPasskeyLogin starts a passwordless sign-in.

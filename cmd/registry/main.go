@@ -613,6 +613,16 @@ func runRestoreDatabase(ctx context.Context, cfg config.Config, logger *slog.Log
 	return nil
 }
 
+// requireObjectStoreDirectory refuses a missing or non-directory object store
+// before FileSystem would create it. Stat intentionally resolves symlinks: an
+// installation may keep object-store as a link to a real private directory.
+func requireObjectStoreDirectory(path string) error {
+	if info, err := os.Stat(path); err != nil || !info.IsDir() {
+		return errors.New("migrate-objects requires an existing filesystem object store at " + path + "; nothing was copied")
+	}
+	return nil
+}
+
 // runObjectMaintenance runs offline object commands while holding the
 // instance lock that serve also takes.
 func runObjectMaintenance(ctx context.Context, db *sql.DB, cfg config.Config, logger *slog.Logger, command string, apply bool) (err error) {
@@ -630,9 +640,10 @@ func runObjectMaintenance(ctx context.Context, db *sql.DB, cfg config.Config, lo
 		}
 		sourcePath := filepath.Join(cfg.DataDir, "object-store")
 		// NewFileSystem creates a missing root, which would turn a wrong data
-		// directory into a successful migration of an empty store.
-		if info, err := os.Lstat(sourcePath); err != nil || !info.IsDir() {
-			return errors.New("migrate-objects requires an existing filesystem object store at " + sourcePath + "; nothing was copied")
+		// directory into a successful migration of an empty store. Stat follows
+		// a symlinked object-store to its target, matching NewFileSystem.
+		if err := requireObjectStoreDirectory(sourcePath); err != nil {
+			return err
 		}
 		source, err := storage.NewFileSystem(sourcePath)
 		if err != nil {
