@@ -428,10 +428,11 @@ func run(ctx context.Context, args []string, logger *slog.Logger) (err error) {
 		workers.Wait()
 	}()
 	replicationDone := make(chan struct{})
+	var replicationErr error
 	if replicator != nil {
 		go func() {
 			defer close(replicationDone)
-			replicator.Run(workerCtx)
+			replicationErr = replicator.Run(workerCtx)
 		}()
 	} else {
 		close(replicationDone)
@@ -450,6 +451,9 @@ func run(ctx context.Context, args []string, logger *slog.Logger) (err error) {
 	case <-replicationDone:
 	case <-time.After(replicationShutdownTimeout):
 		return errors.Join(serveErr, errors.New("SQLite replication did not finish its final upload before the shutdown deadline"))
+	}
+	if replicationErr != nil {
+		serveErr = errors.Join(serveErr, errors.New("SQLite replication did not finish its final upload"), replicationErr)
 	}
 	if serveErr != nil {
 		return errors.Join(errors.New("HTTP server failed"), serveErr)

@@ -177,17 +177,19 @@ func (r *Replicator) Status() Status {
 }
 
 // Run replicates until ctx is cancelled, then makes one last bounded attempt
-// so that a graceful shutdown ships the final transactions.
-func (r *Replicator) Run(ctx context.Context) {
+// so that a graceful shutdown ships the final transactions. The error of that
+// final attempt is returned so the caller can fail the shutdown instead of
+// exiting successfully with unreplicated writes.
+func (r *Replicator) Run(ctx context.Context) error {
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			flushCtx, cancel := context.WithTimeout(context.Background(), finalFlushTimeout)
-			r.cycle(flushCtx, true)
+			err := r.cycle(flushCtx, true)
 			cancel()
-			return
+			return err
 		case <-timer.C:
 			r.cycle(ctx, false)
 			timer.Reset(r.options.Interval)
