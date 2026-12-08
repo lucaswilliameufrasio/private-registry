@@ -93,6 +93,11 @@ func TestPostgresRestoreFailureLeavesTheTargetReusable(t *testing.T) {
 	}
 
 	target, targetDSN := open()
+	// A schema the target already had, and which the dump does not mention,
+	// must survive a rejected restore: cleanup only drops what pg_restore added.
+	if _, err := target.ExecContext(ctx, `CREATE SCHEMA preexisting_empty`); err != nil {
+		t.Fatal(err)
+	}
 	targetStore, err := storage.NewFileSystem(filepath.Join(privateDir(t, "target"), "object-store"))
 	if err != nil {
 		t.Fatal(err)
@@ -105,12 +110,32 @@ func TestPostgresRestoreFailureLeavesTheTargetReusable(t *testing.T) {
 	if !strings.Contains(err.Error(), "emptied") {
 		t.Fatalf("rejected restore should report an emptied target: %v", err)
 	}
-	var tables int
-	if err := target.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = current_schema()`).Scan(&tables); err != nil {
+	relations := func(schema string) int {
+		t.Helper()
+		var count int
+		err := target.QueryRowContext(ctx, `
+SELECT COUNT(*)
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = $1
+  AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')`, schema).Scan(&count)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return count
+	}
+	if left := relations("public"); left != 0 {
+		t.Fatalf("rejected restore left %d relations in public", left)
+	}
+	var kept int
+	if err := target.QueryRowContext(ctx, `SELECT COUNT(*) FROM pg_namespace WHERE nspname = 'preexisting_empty'`).Scan(&kept); err != nil {
 		t.Fatal(err)
 	}
-	if tables != 0 {
-		t.Fatalf("rejected restore left %d tables in the target", tables)
+	if kept != 1 {
+		t.Fatal("rejected restore dropped a schema that existed before it ran")
+	}
+	if left := relations("preexisting_empty"); left != 0 {
+		t.Fatalf("rejected restore populated the pre-existing schema with %d relations", left)
 	}
 
 	// The next attempt must reach the reference check again, not fail with the
