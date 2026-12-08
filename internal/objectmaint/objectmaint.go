@@ -6,7 +6,9 @@ package objectmaint
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -236,9 +238,10 @@ func Copy(ctx context.Context, source, destination storage.Driver, maxObjectByte
 	return report, err
 }
 
-// RequirePresent fails unless every required object is listed in store. It is
-// meant for an offline migration that must not report success while the
-// database still names an object the destination does not hold.
+// RequirePresent fails unless every required object is present in store and
+// its content hashes to its key. It is meant for an offline migration that
+// must not report success while the database names an object the destination
+// does not hold, or holds corrupted.
 func RequirePresent(ctx context.Context, store storage.Driver, required map[storage.ObjectKey]struct{}) error {
 	if ctx == nil || store == nil {
 		return errors.New("object presence parameters are invalid")
@@ -247,10 +250,10 @@ func RequirePresent(ctx context.Context, store storage.Driver, required map[stor
 	if !ok {
 		return errors.New("object storage cannot be listed")
 	}
-	present := make(map[storage.ObjectKey]struct{}, len(required))
+	listed := make(map[storage.ObjectKey]int64, len(required))
 	err := walker.Walk(ctx, func(object storage.ListedObject) error {
 		if _, needed := required[object.Key]; needed {
-			present[object.Key] = struct{}{}
+			listed[object.Key] = object.Size
 		}
 		return nil
 	})
@@ -260,7 +263,7 @@ func RequirePresent(ctx context.Context, store storage.Driver, required map[stor
 	var missing int
 	var first storage.ObjectKey
 	for key := range required {
-		if _, ok := present[key]; ok {
+		if _, ok := listed[key]; ok {
 			continue
 		}
 		if missing == 0 {
@@ -270,6 +273,27 @@ func RequirePresent(ctx context.Context, store storage.Driver, required map[stor
 	}
 	if missing > 0 {
 		return fmt.Errorf("destination is missing %d object(s) the database requires, starting with %s/%s", missing, first.WorkspaceID, first.SHA256)
+	}
+	// A listed key proves only that an entry exists. Read every required
+	// object and compare its bytes with the key; a truncated or replaced
+	// object would otherwise be served as if it were the published content.
+	hasher := sha256.New()
+	for key := range required {
+		size := listed[key]
+		reader, info, err := store.Open(ctx, key)
+		if err != nil {
+			return fmt.Errorf("destination object %s/%s could not be read or failed verification: %w", key.WorkspaceID, key.SHA256, err)
+		}
+		written, readErr := io.Copy(hasher, io.LimitReader(reader, size+1))
+		closeErr := reader.Close()
+		digest := hex.EncodeToString(hasher.Sum(nil))
+		hasher.Reset()
+		if readErr != nil || closeErr != nil {
+			return fmt.Errorf("destination object %s/%s could not be verified: %w", key.WorkspaceID, key.SHA256, errors.Join(readErr, closeErr))
+		}
+		if written != size || info.Size != size || digest != key.SHA256 {
+			return fmt.Errorf("destination object %s/%s does not match its key; the destination holds corrupted content", key.WorkspaceID, key.SHA256)
+		}
 	}
 	return nil
 }
