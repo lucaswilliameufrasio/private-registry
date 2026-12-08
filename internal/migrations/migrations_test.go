@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"io/fs"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -348,6 +349,73 @@ func TestSQLiteUpgradePreservesExistingGenericRepository(t *testing.T) {
 	if err := db.QueryRowContext(ctx, `SELECT sha256 FROM registry_generic_artifact_files WHERE artifact_file_id = ? AND artifact_version_id = ?`, fileID, versionID).Scan(&retainedDigest); err != nil || retainedDigest != digest {
 		t.Fatalf("upgrade changed existing file reference: err=%v", err)
 	}
+}
+
+func TestMigrateAllowsEditingPendingMigrationButNotApplied(t *testing.T) {
+	cfg := sqliteConfig(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+	db, err := database.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(closeDatabase(t, db))
+
+	// Prepare a database at v16 so v17 is still pending.
+	prepared, err := migrateWithFS(ctx, db, cfg, sqliteMigrationsThrough(t, 16))
+	if err != nil || prepared.CurrentVersion != 16 {
+		t.Fatalf("prepare v16 schema: report=%+v err=%v", prepared, err)
+	}
+	path := "sql/sqlite/000017_go_modules.sql"
+	original, err := fs.ReadFile(embeddedMigrations, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A pending migration may still be corrected: the recorded checksum
+	// follows the new source and the upgrade proceeds.
+	editedPending := migrationFS(t, path, "-- pending correction\n"+string(original))
+	upgraded, err := migrateWithFS(ctx, db, cfg, editedPending)
+	if err != nil {
+		t.Fatalf("edited pending migration was rejected: %v", err)
+	}
+	if upgraded.CurrentVersion != 47 {
+		t.Fatalf("edited pending migration left schema at %d", upgraded.CurrentVersion)
+	}
+
+	// Once applied, the same migration is immutable.
+	editedApplied := migrationFS(t, path, "-- applied correction\n"+string(original))
+	if _, err := migrateWithFS(ctx, db, cfg, editedApplied); err == nil || !strings.Contains(err.Error(), "checksum") {
+		t.Fatalf("edited applied migration was not rejected with a checksum error: %v", err)
+	}
+}
+
+func sqliteMigrationsThrough(t *testing.T, maxVersion int64) fs.FS {
+	t.Helper()
+	entries, err := fs.ReadDir(embeddedMigrations, "sql/sqlite")
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := make(fstest.MapFS)
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		version, err := strconv.ParseInt(name[:6], 10, 64)
+		if err != nil {
+			t.Fatalf("test migration name %q is not versioned: %v", name, err)
+		}
+		if version > maxVersion {
+			continue
+		}
+		data, err := fs.ReadFile(embeddedMigrations, "sql/sqlite/"+name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files["sql/sqlite/"+name] = &fstest.MapFile{Data: data}
+	}
+	return files
 }
 
 func sqliteConfig(t *testing.T) config.Config {

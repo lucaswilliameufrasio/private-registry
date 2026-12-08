@@ -628,7 +628,13 @@ func runObjectMaintenance(ctx context.Context, db *sql.DB, cfg config.Config, lo
 		if cfg.Storage.Driver != config.StorageS3 {
 			return errors.New("migrate-objects copies the filesystem object store into S3; configure REGISTRY_STORAGE_DRIVER=s3 and its destination first")
 		}
-		source, err := storage.NewFileSystem(filepath.Join(cfg.DataDir, "object-store"))
+		sourcePath := filepath.Join(cfg.DataDir, "object-store")
+		// NewFileSystem creates a missing root, which would turn a wrong data
+		// directory into a successful migration of an empty store.
+		if info, err := os.Lstat(sourcePath); err != nil || !info.IsDir() {
+			return errors.New("migrate-objects requires an existing filesystem object store at " + sourcePath + "; nothing was copied")
+		}
+		source, err := storage.NewFileSystem(sourcePath)
 		if err != nil {
 			return err
 		}
@@ -642,7 +648,14 @@ func runObjectMaintenance(ctx context.Context, db *sql.DB, cfg config.Config, lo
 		if err != nil {
 			return err
 		}
-		logger.Info("object migration complete; the filesystem copy was kept", "objects", report.Copied, "bytes", report.Bytes)
+		required, err := objectmaint.RequiredObjects(ctx, db, cfg.DatabaseDriver)
+		if err != nil {
+			return err
+		}
+		if err := objectmaint.RequirePresent(ctx, destination, required); err != nil {
+			return err
+		}
+		logger.Info("object migration complete; the filesystem copy was kept", "objects", report.Copied, "bytes", report.Bytes, "required", len(required))
 		return nil
 	}
 	store, err := openObjectStore(cfg)

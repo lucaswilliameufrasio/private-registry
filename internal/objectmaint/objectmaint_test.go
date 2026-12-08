@@ -217,3 +217,28 @@ func TestInstanceLockExcludesASecondHolder(t *testing.T) {
 	}
 	_ = second.Release()
 }
+
+func TestRequirePresentFindsEveryRequiredObject(t *testing.T) {
+	ctx := context.Background()
+	store, err := storage.NewFileSystem(filepath.Join(t.TempDir(), "objects"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspace := "018f0000-0000-7000-8000-000000000001"
+	info, err := store.Put(ctx, workspace, bytes.NewReader([]byte("present")), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	required := map[storage.ObjectKey]struct{}{info.Key: {}}
+	if err := objectmaint.RequirePresent(ctx, store, required); err != nil {
+		t.Fatalf("present object was reported missing: %v", err)
+	}
+	missing, err := storage.NewObjectKey(workspace, digestOf([]byte("missing")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	required[missing] = struct{}{}
+	if err := objectmaint.RequirePresent(ctx, store, required); err == nil {
+		t.Fatal("missing required object was accepted")
+	}
+}

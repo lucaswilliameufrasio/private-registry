@@ -1119,6 +1119,40 @@ func exerciseModulePublication(t *testing.T, ctx context.Context, db *sql.DB, dr
 	if _, err := service.GetVersion(ctx, publisher, workspace.ID, repo.ID, modulePath, strings.Repeat("x", 300)); err == nil {
 		t.Fatal("invalid version accepted")
 	}
+	// Recovery invalidates an uploaded receipt without changing its status.
+	// Retrying the same module version must create a new reservation instead of
+	// conflicting with the dead one.
+	if _, err := repoService.GrantRepositoryRole(ctx, owner, workspace.ID, repo.ID, publisher, repositories.GrantPublisher); err != nil {
+		t.Fatal(err)
+	}
+	recoveredArchive := archiveFor("v2.7.0")
+	recoveredDigest := sha256.Sum256(recoveredArchive)
+	recoveredRequest := ReservationRequest{ModulePath: modulePath, Version: "v2.7.0", SourceTime: time.Now().UTC(), ModBytes: mod, ZipSize: int64(len(recoveredArchive)), ZipSHA256: hex.EncodeToString(recoveredDigest[:])}
+	recoveredReservation, err := service.ReservePublication(ctx, publisher, workspace.ID, repo.ID, recoveredRequest)
+	if err != nil {
+		t.Fatalf("reserve recovery retry version: %v", err)
+	}
+	if err := service.ReceiveReservation(ctx, publisher, workspace.ID, repo.ID, recoveredReservation.ID, bytes.NewReader(recoveredArchive)); err != nil {
+		t.Fatalf("upload recovery retry version: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE registry_go_upload_sessions SET recovery_invalidated = 1 WHERE upload_session_id = `+bind(1), recoveredReservation.ID); err != nil {
+		t.Fatalf("mark recovered upload invalidated: %v", err)
+	}
+	retriedReservation, err := service.ReservePublication(ctx, publisher, workspace.ID, repo.ID, recoveredRequest)
+	if err != nil {
+		t.Fatalf("recovery-invalidated upload still blocked its version: %v", err)
+	}
+	if retriedReservation.ID == recoveredReservation.ID || retriedReservation.ID == "" {
+		t.Fatalf("recovery retry reused invalidated reservation %q", retriedReservation.ID)
+	}
+	// The invalidated receipt is now allowed to expire, and the unused retry is
+	// released so later quota assertions see the same usage as before.
+	if _, err := db.ExecContext(ctx, `UPDATE registry_go_upload_sessions SET status = 'expired' WHERE upload_session_id = `+bind(1), recoveredReservation.ID); err != nil {
+		t.Fatalf("expire recovered upload: %v", err)
+	}
+	if err := service.CancelReservation(ctx, publisher, workspace.ID, repo.ID, retriedReservation.ID); err != nil {
+		t.Fatalf("cancel recovery retry reservation: %v", err)
+	}
 }
 
 func assertSQLiteGoRecovery(t *testing.T, ctx context.Context, db *sql.DB, root, workspaceID, repositoryID, genericRepositoryID, readerID, memberID, modulePath string, expectedZip []byte, genericFileID string, genericData []byte, goReservationID string, remote storage.Driver) {

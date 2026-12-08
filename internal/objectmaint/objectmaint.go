@@ -67,8 +67,18 @@ func RequiredObjectsTx(ctx context.Context, tx *sql.Tx) (map[storage.ObjectKey]s
 	return collectReferences(ctx, tx, requiredQueries)
 }
 
+// RequiredObjects reads the objects the database must have to be served, in
+// one read transaction.
+func RequiredObjects(ctx context.Context, db *sql.DB, driver config.DatabaseDriver) (map[storage.ObjectKey]struct{}, error) {
+	return readObjects(ctx, db, driver, requiredQueries)
+}
+
 // ReferencedObjects reads every object reference in one read transaction.
 func ReferencedObjects(ctx context.Context, db *sql.DB, driver config.DatabaseDriver) (map[storage.ObjectKey]struct{}, error) {
+	return readObjects(ctx, db, driver, referenceQueries)
+}
+
+func readObjects(ctx context.Context, db *sql.DB, driver config.DatabaseDriver, queries []string) (map[storage.ObjectKey]struct{}, error) {
 	if db == nil || ctx == nil {
 		return nil, errors.New("object reference parameters are invalid")
 	}
@@ -81,7 +91,7 @@ func ReferencedObjects(ctx context.Context, db *sql.DB, driver config.DatabaseDr
 		return nil, errors.New("object references could not be read")
 	}
 	defer func() { _ = tx.Rollback() }()
-	return ReferencedObjectsTx(ctx, tx)
+	return collectReferences(ctx, tx, queries)
 }
 
 // ReferencedObjectsTx reads every object reference inside the caller's
@@ -224,6 +234,44 @@ func Copy(ctx context.Context, source, destination storage.Driver, maxObjectByte
 		return nil
 	})
 	return report, err
+}
+
+// RequirePresent fails unless every required object is listed in store. It is
+// meant for an offline migration that must not report success while the
+// database still names an object the destination does not hold.
+func RequirePresent(ctx context.Context, store storage.Driver, required map[storage.ObjectKey]struct{}) error {
+	if ctx == nil || store == nil {
+		return errors.New("object presence parameters are invalid")
+	}
+	walker, ok := store.(storage.Walker)
+	if !ok {
+		return errors.New("object storage cannot be listed")
+	}
+	present := make(map[storage.ObjectKey]struct{}, len(required))
+	err := walker.Walk(ctx, func(object storage.ListedObject) error {
+		if _, needed := required[object.Key]; needed {
+			present[object.Key] = struct{}{}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	var missing int
+	var first storage.ObjectKey
+	for key := range required {
+		if _, ok := present[key]; ok {
+			continue
+		}
+		if missing == 0 {
+			first = key
+		}
+		missing++
+	}
+	if missing > 0 {
+		return fmt.Errorf("destination is missing %d object(s) the database requires, starting with %s/%s", missing, first.WorkspaceID, first.SHA256)
+	}
+	return nil
 }
 
 func requireKnownSchema(ctx context.Context, tx *sql.Tx) error {
