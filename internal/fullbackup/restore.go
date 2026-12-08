@@ -25,18 +25,25 @@ type VerifyReport struct {
 	ID            string
 	Objects       int
 	DatabaseBytes int64
+	// ReferencesChecked reports whether the object references inside the dump
+	// were compared with the manifest. It is false for PostgreSQL, whose dump
+	// is checked structurally without a restore.
+	ReferencesChecked bool
 }
 
 // Verify downloads and decrypts one backup with the operator's identity,
 // checks the database digest and integrity, checks that the database names
 // only objects the manifest lists, and decrypts and checks every object. It
-// never touches the installation.
+// never touches the installation. For PostgreSQL the dump is only listed
+// structurally, so its own object references are not compared; the report says
+// so through ReferencesChecked.
 func Verify(ctx context.Context, bucket Bucket, identity age.Identity, id, staging, pgRestore string) (VerifyReport, error) {
 	manifest, plaintextPath, cleanup, err := fetchDatabase(ctx, bucket, identity, id, staging)
 	if err != nil {
 		return VerifyReport{}, err
 	}
 	defer cleanup()
+	referencesChecked := false
 	listed := make(map[storage.ObjectKey]int64, len(manifest.Objects))
 	for _, object := range manifest.Objects {
 		key, _ := storage.NewObjectKey(object.WorkspaceID, object.SHA256)
@@ -44,6 +51,7 @@ func Verify(ctx context.Context, bucket Bucket, identity age.Identity, id, stagi
 	}
 	switch config.DatabaseDriver(manifest.Driver) {
 	case config.SQLite:
+		referencesChecked = true
 		db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(plaintextPath)+"?mode=ro&immutable=1")
 		if err != nil {
 			return VerifyReport{}, errors.New("backed-up database could not be opened")
@@ -104,7 +112,7 @@ func Verify(ctx context.Context, bucket Bucket, identity age.Identity, id, stagi
 			return VerifyReport{}, err
 		}
 	}
-	return VerifyReport{ID: manifest.ID, Objects: len(listed), DatabaseBytes: manifest.DatabaseBytes}, nil
+	return VerifyReport{ID: manifest.ID, Objects: len(listed), DatabaseBytes: manifest.DatabaseBytes, ReferencesChecked: referencesChecked}, nil
 }
 
 // fetchDatabase downloads, decrypts and checks the database dump of id (the

@@ -750,7 +750,7 @@ func runBackupCommand(ctx context.Context, command string, args []string, logger
 		if err != nil {
 			return err
 		}
-		logger.Info("backup verified", "id", report.ID, "objects", report.Objects, "database_bytes", report.DatabaseBytes)
+		logger.Info("backup verified", "id", report.ID, "objects", report.Objects, "database_bytes", report.DatabaseBytes, "database_references_checked", report.ReferencesChecked)
 		return nil
 	default:
 		identity, err := loadAgeIdentity(*identityPath)
