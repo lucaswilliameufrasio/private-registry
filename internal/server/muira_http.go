@@ -87,7 +87,7 @@ func (h *authHTTP) muiraLinkStart(response http.ResponseWriter, request *http.Re
 	if !requireRecentMFA(response, session) {
 		return
 	}
-	start, err := h.service.BeginMuiraLink(request.Context(), session.UserID)
+	start, err := h.service.BeginMuiraLink(request.Context(), session.UserID, session.ID)
 	if err != nil {
 		writeMuiraError(response, err)
 		return
