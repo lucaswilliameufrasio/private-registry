@@ -53,8 +53,16 @@ func InspectArchive(ctx context.Context, source io.Reader, name, version string,
 	parents := make(map[string]struct{})
 	var result ArchiveContents
 	for {
+		// tar.Reader reports io.EOF both after the two zero blocks that end an
+		// archive and when the stream simply stops after the last entry. Only
+		// the first case consumes two blocks, so the bytes read by this Next
+		// call distinguish a complete archive from a truncated one.
+		before := uncompressed.N
 		header, err := tarReader.Next()
 		if errors.Is(err, io.EOF) {
+			if before-uncompressed.N < 1024 {
+				return ArchiveContents{}, errors.New("Cargo archive tar end marker is missing")
+			}
 			break
 		}
 		if err != nil {
