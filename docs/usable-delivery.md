@@ -144,10 +144,11 @@ export REGISTRY_BACKUP_S3_DNS_SERVER=1.1.1.1:53
 export REGISTRY_BACKUP_AGE_RECIPIENT=age1pq1...   # chave pública pós-quântica; a identidade fica fora do servidor
 ```
 
-- Gere a chave com `age-keygen -pq -o identity.txt` num lugar seguro; só a linha `age1pq1...` (≈2 KB) vai para o servidor. A identidade `AGE-SECRET-KEY-PQ-1...` continua curta e decifra também os backups antigos X25519.
+- Gere a chave com `age-keygen -pq -o identity.txt` num lugar seguro; só a linha `age1pq1...` (≈2 KB) vai para o servidor. A identidade `AGE-SECRET-KEY-PQ-1...` abre os backups cifrados para essa chave, e só para ela. O servidor valida o destinatário ao carregar a configuração: defina a chave antes de subir o `serve` ou de agendar o `backup`.
 - Agende `registry backup` (por exemplo diário, por systemd timer). Ele roda com o servidor no ar, funciona com SQLite e PostgreSQL (com `pg_dump` do mesmo major) e mantém a cópia recém-publicada mais as outras mais recentes até o limite (`REGISTRY_BACKUP_RETAIN`, padrão 7).
 - Agende também `registry verify-backup --identity identity.txt`, de preferência em outro host: ele decifra e confere banco e todos os objetos.
 - Para reconstruir em outro host, siga o ensaio abaixo antes de liberar tráfego.
+- Trocar o destinatário exige um bucket novo ou recifrar os objetos existentes: o bucket reaproveita objetos pelo hash, e os que já estão lá continuam cifrados para a chave que os publicou. Enquanto houver snapshots da chave anterior na retenção, guarde a identidade anterior; a nova não abre esses snapshots.
 - Use um bucket e, de preferência, um provedor diferentes dos de produção. Detalhes no [ADR 0048](adr/0048-encrypted-installation-backups.md).
 
 #### Ensaio de perda do servidor
