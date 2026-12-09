@@ -136,6 +136,121 @@ func TestCollectionReconcilesFailedAttemptsByGrace(t *testing.T) {
 	_ = reader.Close()
 }
 
+// TestCollectionPreservesEveryRequiredObject keeps the backup and collection
+// policies aligned: whatever RequiredObjects names before a collection must
+// still exist afterwards. A verified attempt that reached a terminal state
+// (rejected, or invalidated by recovery) is reclaimed once its grace window
+// closes, so it must not be part of the backup's required set either.
+func TestCollectionPreservesEveryRequiredObject(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	dataDir := filepath.Join(t.TempDir(), "data")
+	if err := os.Mkdir(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Config{DataDir: dataDir, DatabaseDriver: config.SQLite, DatabaseDSN: filepath.Join(dataDir, "registry.sqlite"), DatabaseMaxOpenConns: 4}
+	db, err := database.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := migrations.Migrate(ctx, db, cfg); err != nil {
+		t.Fatal(err)
+	}
+	owner, err := bootstrap.CreateFirstAdmin(ctx, db, config.SQLite, bootstrap.AdminInput{LoginName: "required.owner", DisplayName: "Required", Email: "required@example.invalid", Password: []byte("synthetic-required-password-never-reuse"), OperatorLabel: "synthetic-test-operator"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspaceService, err := workspaces.New(db, config.SQLite)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspace, err := workspaceService.CreateWorkspace(ctx, owner, "required", "Required")
+	if err != nil {
+		t.Fatal(err)
+	}
+	repos, err := repositories.New(db, config.SQLite)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repository, err := repos.CreateWithFormat(ctx, owner, workspace.ID, "modules", "Modules", repositories.FormatGo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	store, err := storage.NewFileSystem(filepath.Join(root, "objects"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	put := func(content []byte) storage.ObjectKey {
+		t.Helper()
+		info, err := store.Put(ctx, workspace.ID, bytes.NewReader(content), 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(root, "objects", "objects", "workspaces", workspace.ID, info.Key.SHA256[:2], info.Key.SHA256)
+		when := time.Now().Add(-72 * time.Hour)
+		if err := os.Chtimes(path, when, when); err != nil {
+			t.Fatal(err)
+		}
+		return info.Key
+	}
+	invalidated := put([]byte("verified attempt invalidated by recovery"))
+	rejected := put([]byte("verified attempt rejected by review"))
+	live := put([]byte("verified attempt that can still publish"))
+	published := put([]byte("published module"))
+	now := time.Now().UTC()
+	created := now.Add(-96 * time.Hour)
+	modBytes := []byte("module example.com/required\n")
+	insertSession := func(module string, key storage.ObjectKey, status string, invalidated int, verified int, expires time.Time) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, `INSERT INTO registry_go_upload_sessions
+			(upload_session_id, workspace_id, repository_id, repository_format, module_path, version, mod_bytes, zip_sha256, zip_size, source_time, status, recovery_invalidated, object_verified, created_by, created_at_ms, expires_at_ms)
+			VALUES (?, ?, ?, 'go', ?, 'v1.0.0', ?, ?, 1024, '2026-01-01T00:00:00Z', ?, ?, ?, ?, ?, ?)`,
+			uuid.NewString(), workspace.ID, repository.ID, module, modBytes, key.SHA256, status, invalidated, verified, owner, created.UnixMilli(), expires.UnixMilli()); err != nil {
+			t.Fatalf("insert %s session: %v", status, err)
+		}
+	}
+	insertSession("example.com/invalidated", invalidated, "uploaded", 1, 1, now.Add(-48*time.Hour))
+	insertSession("example.com/rejected", rejected, "rejected", 0, 1, now.Add(-48*time.Hour))
+	insertSession("example.com/live", live, "uploaded", 0, 1, now.Add(time.Hour))
+	if _, err := db.ExecContext(ctx, `INSERT INTO registry_go_module_versions
+		(module_version_id, workspace_id, repository_id, repository_format, module_path, version, mod_bytes, zip_sha256, zip_size, source_time, created_by, created_at)
+		VALUES (?, ?, ?, 'go', 'example.com/published', 'v1.0.0', ?, ?, 1024, '2026-01-01T00:00:00Z', ?, ?)`,
+		uuid.NewString(), workspace.ID, repository.ID, modBytes, published.SHA256, owner, now.Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+
+	required, err := objectmaint.RequiredObjects(ctx, db, config.SQLite)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, terminal := range []storage.ObjectKey{invalidated, rejected} {
+		if _, ok := required[terminal]; ok {
+			t.Fatalf("terminal attempt %s is still required by a backup", terminal.SHA256)
+		}
+	}
+	for _, kept := range []storage.ObjectKey{live, published} {
+		if _, ok := required[kept]; !ok {
+			t.Fatalf("live reference %s is missing from the required set", kept.SHA256)
+		}
+	}
+
+	report, err := objectmaint.Collect(ctx, db, config.SQLite, store, now, 24*time.Hour, true)
+	if err != nil || report.Deleted != 2 {
+		t.Fatalf("collect terminal attempts: %+v %v", report, err)
+	}
+	for _, terminal := range []storage.ObjectKey{invalidated, rejected} {
+		if reader, _, err := store.Open(ctx, terminal); err == nil {
+			_ = reader.Close()
+			t.Fatalf("terminal object %s survived collection", terminal.SHA256)
+		}
+	}
+	if err := objectmaint.RequirePresent(ctx, store, required); err != nil {
+		t.Fatalf("collection removed an object the database requires: %v", err)
+	}
+}
+
 func TestSQLiteObjectCollection(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()

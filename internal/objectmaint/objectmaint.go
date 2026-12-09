@@ -106,19 +106,21 @@ func failedReferenceQueries(cutoff time.Time, driver config.DatabaseDriver) []re
 }
 
 // requiredQueries list the references that must have a stored object: what
-// is published, and uploads whose object the registry already verified. This
-// is what a backup has to contain.
+// is published, and attempts whose verified object can still become a
+// publication. Terminal attempts are excluded on purpose: once their grace
+// window closes, collection reclaims their objects, so a backup that still
+// demanded them could never complete. This is what a backup has to contain.
 var requiredQueries = []string{
 	`SELECT workspace_id, sha256 FROM registry_generic_artifact_files`,
-	`SELECT workspace_id, object_sha256 FROM registry_generic_upload_sessions WHERE object_sha256 IS NOT NULL AND status IN ('uploaded', 'published')`,
+	`SELECT workspace_id, object_sha256 FROM registry_generic_upload_sessions WHERE object_sha256 IS NOT NULL AND status IN ('uploaded', 'published') AND recovery_invalidated = 0`,
 	`SELECT workspace_id, zip_sha256 FROM registry_go_module_versions`,
-	`SELECT workspace_id, zip_sha256 FROM registry_go_upload_sessions WHERE object_verified = 1`,
+	`SELECT workspace_id, zip_sha256 FROM registry_go_upload_sessions WHERE object_verified = 1 AND status IN ('uploaded', 'published') AND recovery_invalidated = 0`,
 	`SELECT workspace_id, archive_sha256 FROM registry_cargo_versions`,
-	`SELECT workspace_id, archive_sha256 FROM registry_cargo_reservations WHERE object_verified = 1`,
+	`SELECT workspace_id, archive_sha256 FROM registry_cargo_reservations WHERE object_verified = 1 AND status = 'uploaded' AND recovery_invalidated = 0`,
 	`SELECT workspace_id, tarball_sha256 FROM registry_npm_versions`,
-	`SELECT workspace_id, tarball_sha256 FROM registry_npm_reservations WHERE object_verified = 1`,
+	`SELECT workspace_id, tarball_sha256 FROM registry_npm_reservations WHERE object_verified = 1 AND status = 'uploaded' AND recovery_invalidated = 0`,
 	`SELECT workspace_id, tarball_sha256 FROM registry_pub_versions`,
-	`SELECT workspace_id, tarball_sha256 FROM registry_pub_reservations WHERE object_verified = 1`,
+	`SELECT workspace_id, tarball_sha256 FROM registry_pub_reservations WHERE object_verified = 1 AND status = 'uploaded' AND recovery_invalidated = 0`,
 	`SELECT workspace_id, SUBSTR(digest, 8) FROM registry_oci_blobs`,
 }
 
