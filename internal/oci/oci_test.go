@@ -426,6 +426,15 @@ func exerciseOCIReview(t *testing.T, ctx context.Context, db *sql.DB, driver con
 	if err != nil || len(reviews) != 1 || reviews[0].Tag != "v1" || reviews[0].Image != "app" || reviews[0].SubmittedBy != owner {
 		t.Fatalf("pending reviews: %+v %v", reviews, err)
 	}
+	if page, more, err := service.ListReviewsPage(ctx, reviewer.String(), workspace.ID, repository.ID, "", 1); err != nil || len(page) != 1 || more || page[0].ID != reviews[0].ID {
+		t.Fatalf("paged reviews: %+v more=%t err=%v", page, more, err)
+	}
+	if _, _, err := service.ListReviewsPage(ctx, reviewer.String(), workspace.ID, repository.ID, "not-a-uuid", 1); !errors.Is(err, oci.ErrReviewCursor) {
+		t.Fatalf("invalid review cursor = %v; want ErrReviewCursor", err)
+	}
+	if _, _, err := service.ListReviewsPage(ctx, reviewer.String(), workspace.ID, repository.ID, "", 201); !errors.Is(err, oci.ErrReviewCursor) {
+		t.Fatalf("oversized review page = %v; want ErrReviewCursor", err)
+	}
 	if submitted, err := service.ReviewManifest(ctx, reviewer.String(), workspace.ID, repository.ID, reviews[0].ID); err != nil || !bytes.Equal(submitted.Content, manifest) {
 		t.Fatalf("review manifest: %v", err)
 	}

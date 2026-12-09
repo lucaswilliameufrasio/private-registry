@@ -15,6 +15,7 @@ var (
 	ErrReviewUnknown = errors.New("OCI review is unknown or already decided")
 	ErrSelfReview    = errors.New("OCI manifest cannot be reviewed by its submitter")
 	ErrReviewStale   = errors.New("OCI review can no longer be published")
+	ErrReviewCursor  = errors.New("OCI review cursor or page size is invalid")
 )
 
 // Review is one pending or decided submission.
@@ -71,9 +72,35 @@ func (s *Service) queueReview(ctx context.Context, tx *sql.Tx, user, workspace, 
 
 // ListReviews returns pending submissions for workspace managers.
 func (s *Service) ListReviews(ctx context.Context, actor, workspace, repository string) ([]Review, error) {
+	reviews, _, err := s.ListReviewsPage(ctx, actor, workspace, repository, "", 200)
+	return reviews, err
+}
+
+// ListReviewsPage returns one keyset page of pending submissions. The cursor is
+// the last review_id of the previous page; an empty cursor starts at the oldest
+// pending review. The boolean reports whether another page exists.
+func (s *Service) ListReviewsPage(ctx context.Context, actor, workspace, repository, after string, limit int) ([]Review, bool, error) {
+	if limit < 1 || limit > 200 {
+		return nil, false, ErrReviewCursor
+	}
+	if after != "" {
+		parsed, err := uuid.Parse(after)
+		if err != nil || parsed.String() != after {
+			return nil, false, ErrReviewCursor
+		}
+	}
 	var reviews []Review
+	hasMore := false
 	err := s.repos.WithRepositoryManagerTransaction(ctx, actor, workspace, repository, repositories.FormatOCI, func(tx *sql.Tx, _ string) error {
-		rows, err := tx.QueryContext(ctx, `SELECT review_id, digest, media_type, image_name, COALESCE(tag, ''), status, submitted_by, submitted_at_ms, LENGTH(content) FROM registry_oci_reviews WHERE repository_id = `+s.bind(1)+` AND status = 'pending' ORDER BY review_id LIMIT 200`, repository)
+		query := `SELECT review_id, digest, media_type, image_name, COALESCE(tag, ''), status, submitted_by, submitted_at_ms, LENGTH(content) FROM registry_oci_reviews WHERE repository_id = ` + s.bind(1) + ` AND status = 'pending'`
+		args := []any{repository}
+		if after != "" {
+			query += ` AND review_id > ` + s.bind(2)
+			args = append(args, after)
+		}
+		query += ` ORDER BY review_id LIMIT ` + s.bind(len(args)+1)
+		args = append(args, limit+1)
+		rows, err := tx.QueryContext(ctx, query, args...)
 		if err != nil {
 			return ErrUnavailable
 		}
@@ -87,9 +114,16 @@ func (s *Service) ListReviews(ctx context.Context, actor, workspace, repository 
 			review.SubmittedAt = time.UnixMilli(submitted).UTC()
 			reviews = append(reviews, review)
 		}
-		return rows.Err()
+		if err := rows.Err(); err != nil {
+			return ErrUnavailable
+		}
+		if len(reviews) > limit {
+			reviews = reviews[:limit]
+			hasMore = true
+		}
+		return nil
 	})
-	return reviews, err
+	return reviews, hasMore, err
 }
 
 // ReviewManifest returns the submitted document so a reviewer can inspect it.
