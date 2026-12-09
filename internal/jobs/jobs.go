@@ -24,6 +24,9 @@ var (
 type Queue struct {
 	db     *sql.DB
 	driver config.DatabaseDriver
+	// clock, when set, supplies the instant used after the coordination lock
+	// is acquired. Callers' instants remain authoritative without it.
+	clock func() time.Time
 }
 
 type Job struct {
@@ -42,6 +45,34 @@ func New(db *sql.DB, driver config.DatabaseDriver) (*Queue, error) {
 		return nil, ErrUnavailable
 	}
 	return &Queue{db: db, driver: driver}, nil
+}
+
+// NewWithClock builds a queue that reads the current instant after acquiring
+// the coordination lock, so a claim or completion does not act on a time that
+// was observed while waiting for another writer.
+func NewWithClock(db *sql.DB, driver config.DatabaseDriver, clock func() time.Time) (*Queue, error) {
+	if clock == nil {
+		return nil, ErrUnavailable
+	}
+	queue, err := New(db, driver)
+	if err != nil {
+		return nil, err
+	}
+	queue.clock = clock
+	return queue, nil
+}
+
+// currentTime refreshes an observed instant from the injected clock. Without a
+// clock the caller's deterministic instant is kept, as the queue's public
+// methods already require it.
+func (q *Queue) currentTime(observed time.Time) time.Time {
+	if q == nil || q.clock == nil {
+		return observed
+	}
+	if now := q.clock().UTC(); !now.IsZero() {
+		return now
+	}
+	return observed
 }
 
 // Status returns only the lifecycle state, without exposing a job payload.
@@ -173,6 +204,7 @@ func (q *Queue) Abandon(ctx context.Context, id, token string, now time.Time, fa
 		return ErrInvalid
 	}
 	return q.transaction(ctx, func(tx *sql.Tx) error {
+		now = q.currentTime(now)
 		query := `UPDATE registry_jobs SET status = 'dead', lease_token = NULL, lease_until_ms = NULL, last_failure_code = 'operation_failed', dead_letter_code = ` + q.bind(1) + `, revision = revision + 1, updated_at_ms = ` + q.bind(2) + ` WHERE job_id = ` + q.bind(3) + ` AND status = 'running' AND lease_token = ` + q.bind(4) + ` AND lease_until_ms > ` + q.bind(5)
 		result, err := tx.ExecContext(ctx, query, code, now.UnixMilli(), id, token, now.UnixMilli())
 		if err != nil {
@@ -212,6 +244,7 @@ func (q *Queue) Claim(ctx context.Context, kind string, now time.Time, duration 
 	var job Job
 	found := false
 	err := q.transaction(ctx, func(tx *sql.Tx) error {
+		now = q.currentTime(now)
 		// Limit cleanup per call so many exhausted leases cannot monopolize the lock.
 		for i := 0; i < 32; i++ {
 			query := `SELECT job_id, idempotency_key, kind, payload, attempts, max_attempts FROM registry_jobs
@@ -272,6 +305,10 @@ func (q *Queue) Finish(ctx context.Context, id, token string, success bool, now,
 		return ErrInvalid
 	}
 	return q.transaction(ctx, func(tx *sql.Tx) error {
+		now = q.currentTime(now)
+		if !success && next.Before(now) {
+			next = now
+		}
 		var attempts, maxAttempts int
 		query := `SELECT attempts, max_attempts FROM registry_jobs WHERE job_id = ` + q.bind(1) + ` AND status = 'running' AND lease_token = ` + q.bind(2) + ` AND lease_until_ms > ` + q.bind(3)
 		if err := tx.QueryRowContext(ctx, query, id, token, now.UnixMilli()).Scan(&attempts, &maxAttempts); errors.Is(err, sql.ErrNoRows) {
@@ -311,6 +348,10 @@ func (q *Queue) Reschedule(ctx context.Context, id, token string, now, next time
 		return ErrInvalid
 	}
 	return q.transaction(ctx, func(tx *sql.Tx) error {
+		now = q.currentTime(now)
+		if !next.After(now) {
+			return ErrInvalid
+		}
 		query := `UPDATE registry_jobs SET status = 'pending', attempts = 0, available_at_ms = ` + q.bind(1) +
 			`, lease_token = NULL, lease_until_ms = NULL, last_failure_code = NULL, revision = revision + 1, updated_at_ms = ` + q.bind(2) +
 			` WHERE job_id = ` + q.bind(3) + ` AND status = 'running' AND lease_token = ` + q.bind(4) + ` AND lease_until_ms > ` + q.bind(5)
@@ -338,6 +379,7 @@ func (q *Queue) Heartbeat(ctx context.Context, id, token string, now time.Time, 
 		return ErrInvalid
 	}
 	return q.transaction(ctx, func(tx *sql.Tx) error {
+		now = q.currentTime(now)
 		var leaseUntil int64
 		query := `SELECT lease_until_ms FROM registry_jobs WHERE job_id = ` + q.bind(1) + ` AND status = 'running' AND lease_token = ` + q.bind(2) + ` AND lease_until_ms > ` + q.bind(3)
 		if err := tx.QueryRowContext(ctx, query, id, token, now.UnixMilli()).Scan(&leaseUntil); errors.Is(err, sql.ErrNoRows) {

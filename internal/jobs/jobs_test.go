@@ -28,6 +28,46 @@ func TestSQLiteQueueClaimsAndFencing(t *testing.T) {
 	exerciseQueue(t, db, cfg.DatabaseDriver)
 }
 
+func TestQueueRefreshesLeaseClockAfterLock(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "data")
+	cfg := config.Config{DataDir: root, DatabaseDriver: config.SQLite, DatabaseDSN: filepath.Join(root, "registry.sqlite"), DatabaseMaxOpenConns: 4}
+	ctx := context.Background()
+	db, err := database.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if _, err := migrations.Migrate(ctx, db, cfg); err != nil {
+		t.Fatal(err)
+	}
+	base := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	current := base
+	queue, err := NewWithClock(db, config.SQLite, func() time.Time { return current })
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := queue.Enqueue(ctx, "clock-key", "clock-probe", "{}", 5, base, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The caller observes a stale instant, but the lock is acquired later.
+	first, err := queue.Claim(ctx, "clock-probe", base, time.Minute)
+	if err != nil || first.ID != id || !first.LeaseUntil.Equal(base.Add(time.Minute)) {
+		t.Fatalf("first claim = %+v, %v", first, err)
+	}
+	current = base.Add(2 * time.Minute)
+	second, err := queue.Claim(ctx, "clock-probe", base, time.Minute)
+	if err != nil || second.ID != id || second.Attempts != 2 {
+		t.Fatalf("reclaim with refreshed clock = %+v, %v", second, err)
+	}
+	if !second.LeaseUntil.Equal(current.Add(time.Minute)) {
+		t.Fatalf("reclaimed lease until %s; want %s", second.LeaseUntil, current.Add(time.Minute))
+	}
+	if err := queue.Finish(ctx, id, second.LeaseToken, true, base, time.Time{}); err != nil {
+		t.Fatalf("finish with refreshed clock: %v", err)
+	}
+}
+
 func exerciseQueue(t *testing.T, db *sql.DB, driver config.DatabaseDriver) {
 	t.Helper()
 	ctx := context.Background()
