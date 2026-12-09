@@ -566,6 +566,51 @@ func TestGenericArtifactPublishRequiresEveryDeclaredPath(t *testing.T) {
 	}
 }
 
+func TestRecoveryInvalidatedPathCanBeResentAndPublished(t *testing.T) {
+	fixture := newArtifactFixture(t)
+	ctx := context.Background()
+	publisherID := fixture.userIDs["publisher"]
+	payload := []byte("recovered bytes")
+
+	original := startFixtureUpload(t, fixture, publisherID, "recovered", "v1", "data.bin", payload)
+	if _, err := fixture.service.ReceiveUpload(ctx, publisherID, fixture.workspaceID, fixture.repositoryID,
+		original.ID, bytes.NewReader(payload)); err != nil {
+		t.Fatal("receive original upload:", err)
+	}
+	// This is the state isolated recovery leaves behind for an uploaded
+	// receipt: the object and digest remain, but publishing is refused.
+	if _, err := fixture.db.ExecContext(ctx, `UPDATE registry_generic_upload_sessions SET recovery_invalidated = 1 WHERE upload_session_id = ?`, original.ID); err != nil {
+		t.Fatal("invalidate recovered upload:", err)
+	}
+	if _, err := fixture.service.Publish(ctx, publisherID, fixture.workspaceID, fixture.repositoryID,
+		original.ArtifactVersionID); !errors.Is(err, ErrVersionIncomplete) {
+		t.Fatalf("publish after recovery invalidation error = %v; want ErrVersionIncomplete", err)
+	}
+
+	replacement := startFixtureUpload(t, fixture, publisherID, "recovered", "v1", "data.bin", payload)
+	if replacement.ArtifactVersionID != original.ArtifactVersionID {
+		t.Fatalf("replacement version = %s; want %s", replacement.ArtifactVersionID, original.ArtifactVersionID)
+	}
+	if _, err := fixture.service.ReceiveUpload(ctx, publisherID, fixture.workspaceID, fixture.repositoryID,
+		replacement.ID, bytes.NewReader(payload)); err != nil {
+		t.Fatal("receive replacement upload:", err)
+	}
+	var originalStatus string
+	if err := fixture.db.QueryRowContext(ctx, `SELECT status FROM registry_generic_upload_sessions WHERE upload_session_id = ?`, original.ID).Scan(&originalStatus); err != nil {
+		t.Fatal("read superseded upload:", err)
+	}
+	if originalStatus != "rejected" {
+		t.Fatalf("superseded receipt status = %q; want rejected", originalStatus)
+	}
+	published, err := fixture.service.Publish(ctx, publisherID, fixture.workspaceID, fixture.repositoryID, original.ArtifactVersionID)
+	if err != nil {
+		t.Fatalf("publish after re-sending the invalidated path: %v", err)
+	}
+	if len(published.Files) != 1 || published.Files[0].SHA256 != replacement.ExpectedSHA256 {
+		t.Fatalf("published files = %+v; want the replacement receipt only", published.Files)
+	}
+}
+
 func TestGenericArtifactCancelsAbandonedDeclaration(t *testing.T) {
 	fixture := newArtifactFixture(t)
 	ctx := context.Background()
