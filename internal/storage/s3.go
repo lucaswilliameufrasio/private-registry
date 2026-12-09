@@ -92,7 +92,9 @@ func (s *S3) Put(ctx context.Context, workspaceID string, source io.Reader, maxB
 		}
 	}()
 	hasher := sha256.New()
-	size, err := io.Copy(io.MultiWriter(file, hasher), &io.LimitedReader{R: contextReader{ctx: ctx, reader: source}, N: maxBytes + 1})
+	source, stopSource := cancelableSource(ctx, source)
+	defer stopSource()
+	size, err := io.Copy(io.MultiWriter(file, hasher), &io.LimitedReader{R: source, N: maxBytes + 1})
 	if err != nil {
 		if ctx.Err() != nil {
 			return ObjectInfo{}, ctx.Err()
@@ -208,7 +210,9 @@ func (s *S3) openVerified(ctx context.Context, key ObjectKey) (*s3StagedFile, Ob
 		return nil, ObjectInfo{}, err
 	}
 	hasher := sha256.New()
-	size, err := io.Copy(io.MultiWriter(file, hasher), &io.LimitedReader{R: contextReader{ctx: ctx, reader: result.Body}, N: s.maxObject + 1})
+	body, stopBody := cancelableSource(ctx, result.Body)
+	defer stopBody()
+	size, err := io.Copy(io.MultiWriter(file, hasher), &io.LimitedReader{R: body, N: s.maxObject + 1})
 	closeErr := result.Body.Close()
 	bodyClosed = true
 	if ctx.Err() != nil {

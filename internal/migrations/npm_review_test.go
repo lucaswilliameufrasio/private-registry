@@ -71,13 +71,15 @@ func exerciseNPMReviewMigration(t *testing.T, ctx context.Context, db *sql.DB, c
 	delete(old, "sql/sqlite/000046_email_delivery.sql")
 	delete(old, "sql/postgres/000046_email_delivery.sql")
 	delete(old, "sql/sqlite/000047_email_failures.sql")
+	delete(old, "sql/sqlite/000048_job_dead_letter_code.sql")
 	delete(old, "sql/postgres/000047_email_failures.sql")
+	delete(old, "sql/postgres/000048_job_dead_letter_code.sql")
 	if report, err := migrateWithFS(ctx, db, cfg, old); err != nil || report.CurrentVersion != 29 {
 		t.Fatalf("prepare v29 fixture: %+v err=%v", report, err)
 	}
 	if !fail {
 		report, err := Migrate(ctx, db, cfg)
-		if err != nil || report.CurrentVersion != 47 || len(report.AppliedVersions) != 18 || report.AppliedVersions[0] != 30 || report.AppliedVersions[1] != 31 || report.AppliedVersions[2] != 32 || report.AppliedVersions[3] != 33 || report.AppliedVersions[4] != 34 || report.AppliedVersions[5] != 35 || report.AppliedVersions[6] != 36 || report.AppliedVersions[7] != 37 || report.AppliedVersions[8] != 38 || report.AppliedVersions[9] != 39 || report.AppliedVersions[10] != 40 || report.AppliedVersions[11] != 41 || report.AppliedVersions[12] != 42 || report.AppliedVersions[13] != 43 || report.AppliedVersions[14] != 44 || report.AppliedVersions[15] != 45 || report.AppliedVersions[16] != 46 || report.AppliedVersions[17] != 47 {
+		if err != nil || report.CurrentVersion != 48 || len(report.AppliedVersions) != 19 || report.AppliedVersions[0] != 30 || report.AppliedVersions[1] != 31 || report.AppliedVersions[2] != 32 || report.AppliedVersions[3] != 33 || report.AppliedVersions[4] != 34 || report.AppliedVersions[5] != 35 || report.AppliedVersions[6] != 36 || report.AppliedVersions[7] != 37 || report.AppliedVersions[8] != 38 || report.AppliedVersions[9] != 39 || report.AppliedVersions[10] != 40 || report.AppliedVersions[11] != 41 || report.AppliedVersions[12] != 42 || report.AppliedVersions[13] != 43 || report.AppliedVersions[14] != 44 || report.AppliedVersions[15] != 45 || report.AppliedVersions[16] != 46 || report.AppliedVersions[17] != 47 || report.AppliedVersions[18] != 48 {
 			t.Fatalf("v30 upgrade failed: %+v err=%v", report, err)
 		}
 		if err := VerifyCurrent(ctx, db, cfg.DatabaseDriver, report.InstallationID); err != nil {
@@ -110,7 +112,7 @@ func exerciseNPMReviewMigration(t *testing.T, ctx context.Context, db *sql.DB, c
 	if err != nil {
 		t.Fatalf("repaired pending migration was not accepted: %v", err)
 	}
-	if upgraded.CurrentVersion != 47 {
+	if upgraded.CurrentVersion != 48 {
 		t.Fatalf("repaired pending migration left schema at %d", upgraded.CurrentVersion)
 	}
 	if err := VerifyCurrent(ctx, db, cfg.DatabaseDriver, upgraded.InstallationID); err != nil {

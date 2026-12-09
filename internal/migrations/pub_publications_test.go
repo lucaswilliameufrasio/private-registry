@@ -53,13 +53,15 @@ func exercisePubPublicationMigration(t *testing.T, ctx context.Context, db *sql.
 	delete(old, "sql/sqlite/000046_email_delivery.sql")
 	delete(old, "sql/postgres/000046_email_delivery.sql")
 	delete(old, "sql/sqlite/000047_email_failures.sql")
+	delete(old, "sql/sqlite/000048_job_dead_letter_code.sql")
 	delete(old, "sql/postgres/000047_email_failures.sql")
+	delete(old, "sql/postgres/000048_job_dead_letter_code.sql")
 	if report, err := migrateWithFS(ctx, db, cfg, old); err != nil || report.CurrentVersion != 38 {
 		t.Fatalf("prepare v38 fixture: %+v err=%v", report, err)
 	}
 	if !fail {
 		report, err := Migrate(ctx, db, cfg)
-		if err != nil || report.CurrentVersion != 47 || len(report.AppliedVersions) != 9 || report.AppliedVersions[0] != 39 || report.AppliedVersions[1] != 40 || report.AppliedVersions[2] != 41 || report.AppliedVersions[3] != 42 || report.AppliedVersions[4] != 43 || report.AppliedVersions[5] != 44 || report.AppliedVersions[6] != 45 || report.AppliedVersions[7] != 46 || report.AppliedVersions[8] != 47 {
+		if err != nil || report.CurrentVersion != 48 || len(report.AppliedVersions) != 10 || report.AppliedVersions[0] != 39 || report.AppliedVersions[1] != 40 || report.AppliedVersions[2] != 41 || report.AppliedVersions[3] != 42 || report.AppliedVersions[4] != 43 || report.AppliedVersions[5] != 44 || report.AppliedVersions[6] != 45 || report.AppliedVersions[7] != 46 || report.AppliedVersions[8] != 47 || report.AppliedVersions[9] != 48 {
 			t.Fatalf("v39 upgrade failed: %+v err=%v", report, err)
 		}
 		if err := VerifyCurrent(ctx, db, cfg.DatabaseDriver, report.InstallationID); err != nil {
@@ -92,7 +94,7 @@ func exercisePubPublicationMigration(t *testing.T, ctx context.Context, db *sql.
 	if err != nil {
 		t.Fatalf("repaired pending migration was not accepted: %v", err)
 	}
-	if upgraded.CurrentVersion != 47 {
+	if upgraded.CurrentVersion != 48 {
 		t.Fatalf("repaired pending migration left schema at %d", upgraded.CurrentVersion)
 	}
 	if err := VerifyCurrent(ctx, db, cfg.DatabaseDriver, upgraded.InstallationID); err != nil {

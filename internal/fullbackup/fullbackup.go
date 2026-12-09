@@ -60,6 +60,7 @@ const (
 	manifestVersion  = 1
 	maxManifestBytes = 256 << 20
 	maxDumpBytes     = 64 << 30
+	listPageTimeout  = 30 * time.Second
 )
 
 var backupIDPattern = regexp.MustCompile(`^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}$`)
@@ -141,7 +142,11 @@ func (b Bucket) list(ctx context.Context, prefix string) (map[string]int64, erro
 	found := make(map[string]int64)
 	paginator := s3.NewListObjectsV2Paginator(b.Client, &s3.ListObjectsV2Input{Bucket: aws.String(b.Name), Prefix: aws.String(b.key(prefix))})
 	for paginator.HasMorePages() {
-		page, err := paginator.NextPage(ctx)
+		// Each page gets its own budget so a large listing is not cut off by a
+		// single deadline covering every page.
+		pageContext, cancel := context.WithTimeout(ctx, listPageTimeout)
+		page, err := paginator.NextPage(pageContext)
+		cancel()
 		if err != nil {
 			return nil, err
 		}
@@ -643,11 +648,30 @@ func referencesInTx(ctx context.Context, tx *sql.Tx) (map[storage.ObjectKey]stru
 	return objectmaint.RequiredObjectsTx(ctx, tx)
 }
 
-// ListBackups returns the IDs of complete backups, newest first.
+// ListBackups returns the IDs of complete backups, newest first. The ID second
+// is not enough to order backups created in the same second, so manifests in a
+// shared second are read for their created_at. A missing or unreadable manifest
+// falls back to the ID, which keeps historical backups listable and restorable.
 func ListBackups(ctx context.Context, bucket Bucket) ([]string, error) {
+	entries, _, err := listBackupEntries(ctx, bucket)
+	if err != nil {
+		return nil, err
+	}
+	ordered := make([]string, 0, len(entries))
+	for _, item := range entries {
+		ordered = append(ordered, item.id)
+	}
+	return ordered, nil
+}
+
+// listBackupEntries orders complete backups and also reports the IDs whose
+// relative age could not be established because a manifest in a shared second
+// was unreadable. ListBackups keeps its historical ID fallback for those, while
+// retention preserves the whole ambiguous group rather than guessing.
+func listBackupEntries(ctx context.Context, bucket Bucket) ([]backupOrderEntry, map[string]struct{}, error) {
 	found, err := bucket.list(ctx, "backups/")
 	if err != nil {
-		return nil, fmt.Errorf("backups could not be listed: %w", err)
+		return nil, nil, fmt.Errorf("backups could not be listed: %w", err)
 	}
 	var ids []string
 	prefix := bucket.key("backups") + "/"
@@ -657,24 +681,100 @@ func ListBackups(ctx context.Context, bucket Bucket) ([]string, error) {
 			ids = append(ids, id)
 		}
 	}
-	sort.Sort(sort.Reverse(sort.StringSlice(ids)))
-	return ids, nil
+	entries := make([]backupOrderEntry, 0, len(ids))
+	for _, id := range ids {
+		created, err := time.Parse("20060102T150405Z", id[:16])
+		if err != nil {
+			created = time.Time{}
+		}
+		entries = append(entries, backupOrderEntry{id: id, created: created})
+	}
+	ambiguous := orderBackupEntries(entries, func(id string) (Manifest, error) {
+		return readManifest(ctx, bucket, id)
+	})
+	return entries, ambiguous, nil
+}
+
+// orderBackupEntries sorts entries newest first. Backups sharing a second are
+// ordered by the manifest created_at; when any manifest of such a group cannot
+// be read, the ID only proves the second and the whole group is reported as
+// ambiguous so retention never discards the genuinely newest backup.
+func orderBackupEntries(entries []backupOrderEntry, read func(id string) (Manifest, error)) map[string]struct{} {
+	// Sort by ID first so backups created in the same second are adjacent.
+	sort.Slice(entries, func(i, j int) bool { return entries[i].id > entries[j].id })
+	ambiguous := make(map[string]struct{})
+	// Read manifests only where the ID cannot order the backups.
+	for start := 0; start < len(entries); {
+		end := start + 1
+		for end < len(entries) && entries[end].id[:16] == entries[start].id[:16] {
+			end++
+		}
+		if end-start > 1 {
+			ordered := true
+			for index := start; index < end; index++ {
+				manifest, err := read(entries[index].id)
+				if err != nil || manifest.CreatedAt.IsZero() {
+					ordered = false
+					continue
+				}
+				entries[index].created = manifest.CreatedAt.UTC()
+			}
+			if !ordered {
+				for index := start; index < end; index++ {
+					ambiguous[entries[index].id] = struct{}{}
+				}
+			}
+		}
+		start = end
+	}
+	sortBackupEntries(entries)
+	return ambiguous
+}
+
+// retentionKeep selects the backups retention must preserve. Ambiguous IDs are
+// kept as well: their age is unknown, so deleting one could delete the newest
+// complete backup. Keeping an extra backup is safe; deleting the wrong one is
+// not.
+func retentionKeep(entries []backupOrderEntry, ambiguous map[string]struct{}, retain int) map[string]struct{} {
+	keep := make(map[string]struct{})
+	for index, entry := range entries {
+		if index < retain {
+			keep[entry.id] = struct{}{}
+		}
+	}
+	for id := range ambiguous {
+		keep[id] = struct{}{}
+	}
+	return keep
+}
+
+type backupOrderEntry struct {
+	id      string
+	created time.Time
+}
+
+func sortBackupEntries(entries []backupOrderEntry) {
+	sort.Slice(entries, func(i, j int) bool {
+		if !entries[i].created.Equal(entries[j].created) {
+			return entries[i].created.After(entries[j].created)
+		}
+		return entries[i].id > entries[j].id
+	})
 }
 
 // applyRetention keeps the newest retain complete backups, deletes the
 // others, then deletes objects that no remaining manifest lists. Incomplete
 // backups (no manifest) older than a day are removed too.
 func applyRetention(ctx context.Context, bucket Bucket, retain int) ([]string, error) {
-	ids, err := ListBackups(ctx, bucket)
+	entries, ambiguous, err := listBackupEntries(ctx, bucket)
 	if err != nil {
 		return nil, err
 	}
-	keep := make(map[string]struct{})
-	for index, id := range ids {
-		if index < retain {
-			keep[id] = struct{}{}
-		}
+	ids := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		ids = append(ids, entry.id)
 	}
+	keep := retentionKeep(entries, ambiguous, retain)
 	all, err := bucket.list(ctx, "backups/")
 	if err != nil {
 		return nil, err

@@ -99,7 +99,7 @@ func (o *Outbox) DeliverOnce(ctx context.Context, logger *slog.Logger) (bool, er
 	message, err := o.open(job)
 	if err != nil {
 		logger.Error("queued email could not be opened and was abandoned", "job_id", job.ID)
-		if err := o.queue.Abandon(ctx, job.ID, job.LeaseToken, o.clock().UTC()); err != nil {
+		if err := o.queue.Abandon(ctx, job.ID, job.LeaseToken, o.clock().UTC(), "payload_unreadable"); err != nil {
 			return true, err
 		}
 		o.recordFailure(ctx, logger, job.ID, "unknown", "payload_unreadable")
@@ -113,14 +113,14 @@ func (o *Outbox) DeliverOnce(ctx context.Context, logger *slog.Logger) (bool, er
 		return true, o.queue.Finish(ctx, job.ID, job.LeaseToken, true, finished, time.Time{})
 	case IsPermanent(sendErr):
 		logger.Error("email rejected by provider and abandoned", "provider", o.sender.Provider(), "template", message.Template, "job_id", job.ID, "error", sendErr)
-		if err := o.queue.Abandon(ctx, job.ID, job.LeaseToken, finished); err != nil {
+		if err := o.queue.Abandon(ctx, job.ID, job.LeaseToken, finished, failureLabel(sendErr)); err != nil {
 			return true, err
 		}
 		o.recordFailure(ctx, logger, job.ID, string(message.Template), failureLabel(sendErr))
 		return true, nil
 	case job.Attempts >= job.MaxAttempts:
 		logger.Error("email delivery failed on its last attempt and was abandoned", "provider", o.sender.Provider(), "template", message.Template, "job_id", job.ID, "attempt", job.Attempts, "error", sendErr)
-		if err := o.queue.Finish(ctx, job.ID, job.LeaseToken, false, finished, finished); err != nil {
+		if err := o.queue.Finish(ctx, job.ID, job.LeaseToken, false, finished, finished, failureLabel(sendErr)); err != nil {
 			return true, err
 		}
 		o.recordFailure(ctx, logger, job.ID, string(message.Template), failureLabel(sendErr))
@@ -131,7 +131,7 @@ func (o *Outbox) DeliverOnce(ctx context.Context, logger *slog.Logger) (bool, er
 			delay = wait
 		}
 		logger.Warn("email delivery failed and will be retried", "provider", o.sender.Provider(), "template", message.Template, "job_id", job.ID, "attempt", job.Attempts, "max_attempts", job.MaxAttempts, "retry_in", delay.String(), "error", sendErr)
-		return true, o.queue.Finish(ctx, job.ID, job.LeaseToken, false, finished, finished.Add(delay))
+		return true, o.queue.Finish(ctx, job.ID, job.LeaseToken, false, finished, finished.Add(delay), failureLabel(sendErr))
 	}
 }
 

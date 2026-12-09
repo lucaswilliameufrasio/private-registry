@@ -74,7 +74,9 @@ func exerciseNPMReceiptMigration(t *testing.T, ctx context.Context, db *sql.DB, 
 	delete(old, "sql/sqlite/000046_email_delivery.sql")
 	delete(old, "sql/postgres/000046_email_delivery.sql")
 	delete(old, "sql/sqlite/000047_email_failures.sql")
+	delete(old, "sql/sqlite/000048_job_dead_letter_code.sql")
 	delete(old, "sql/postgres/000047_email_failures.sql")
+	delete(old, "sql/postgres/000048_job_dead_letter_code.sql")
 	if report, err := migrateWithFS(ctx, db, cfg, old); err != nil || report.CurrentVersion != 28 {
 		t.Fatalf("prepare v28 fixture: %+v err=%v", report, err)
 	}
@@ -114,7 +116,7 @@ func exerciseNPMReceiptMigration(t *testing.T, ctx context.Context, db *sql.DB, 
 		}
 	} else {
 		report, err := Migrate(ctx, db, cfg)
-		if err != nil || report.CurrentVersion != 47 || len(report.AppliedVersions) != 19 || report.AppliedVersions[0] != 29 || report.AppliedVersions[1] != 30 || report.AppliedVersions[2] != 31 || report.AppliedVersions[3] != 32 || report.AppliedVersions[4] != 33 || report.AppliedVersions[5] != 34 || report.AppliedVersions[6] != 35 || report.AppliedVersions[7] != 36 || report.AppliedVersions[8] != 37 || report.AppliedVersions[9] != 38 || report.AppliedVersions[10] != 39 || report.AppliedVersions[11] != 40 || report.AppliedVersions[12] != 41 || report.AppliedVersions[13] != 42 || report.AppliedVersions[14] != 43 || report.AppliedVersions[15] != 44 || report.AppliedVersions[16] != 45 || report.AppliedVersions[17] != 46 || report.AppliedVersions[18] != 47 {
+		if err != nil || report.CurrentVersion != 48 || len(report.AppliedVersions) != 20 || report.AppliedVersions[0] != 29 || report.AppliedVersions[1] != 30 || report.AppliedVersions[2] != 31 || report.AppliedVersions[3] != 32 || report.AppliedVersions[4] != 33 || report.AppliedVersions[5] != 34 || report.AppliedVersions[6] != 35 || report.AppliedVersions[7] != 36 || report.AppliedVersions[8] != 37 || report.AppliedVersions[9] != 38 || report.AppliedVersions[10] != 39 || report.AppliedVersions[11] != 40 || report.AppliedVersions[12] != 41 || report.AppliedVersions[13] != 42 || report.AppliedVersions[14] != 43 || report.AppliedVersions[15] != 44 || report.AppliedVersions[16] != 45 || report.AppliedVersions[17] != 46 || report.AppliedVersions[18] != 47 || report.AppliedVersions[19] != 48 {
 			t.Fatalf("v29–v30 upgrade failed: %+v err=%v", report, err)
 		}
 		if err := VerifyCurrent(ctx, db, cfg.DatabaseDriver, report.InstallationID); err != nil {
@@ -132,7 +134,7 @@ func exerciseNPMReceiptMigration(t *testing.T, ctx context.Context, db *sql.DB, 
 		if err != nil {
 			t.Fatalf("repaired pending migration was not accepted: %v", err)
 		}
-		if upgraded.CurrentVersion != 47 {
+		if upgraded.CurrentVersion != 48 {
 			t.Fatalf("repaired pending migration left schema at %d", upgraded.CurrentVersion)
 		}
 		if err := VerifyCurrent(ctx, db, cfg.DatabaseDriver, upgraded.InstallationID); err != nil {

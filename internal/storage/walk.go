@@ -25,6 +25,8 @@ type Walker interface {
 	Walk(ctx context.Context, visit func(ListedObject) error) error
 }
 
+const listPageTimeout = 30 * time.Second
+
 // Walk reports every object below objects/workspaces. Entries that do not
 // match the layout this driver writes are skipped, never deleted.
 func (s *FileSystem) Walk(ctx context.Context, visit func(ListedObject) error) error {
@@ -88,7 +90,11 @@ func (s *S3) Walk(ctx context.Context, visit func(ListedObject) error) error {
 	}
 	paginator := s3.NewListObjectsV2Paginator(s.client, &s3.ListObjectsV2Input{Bucket: aws.String(s.bucket), Prefix: aws.String(root)})
 	for paginator.HasMorePages() {
-		page, err := paginator.NextPage(ctx)
+		// Budget each page separately; a long walk must not exhaust one shared
+		// deadline before its later pages.
+		pageContext, cancel := context.WithTimeout(ctx, listPageTimeout)
+		page, err := paginator.NextPage(pageContext)
+		cancel()
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()

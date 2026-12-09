@@ -199,7 +199,7 @@ func run(ctx context.Context, args []string, logger *slog.Logger) (err error) {
 	if err != nil {
 		return err
 	}
-	jobQueue, err := jobs.New(db, cfg.DatabaseDriver)
+	jobQueue, err := jobs.NewWithClock(db, cfg.DatabaseDriver, time.Now)
 	if err != nil {
 		return err
 	}

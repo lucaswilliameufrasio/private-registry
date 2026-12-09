@@ -211,15 +211,33 @@ func (s *Service) CreateInvitationFor(ctx context.Context, actorUserID, workspac
 // ListInvitations returns metadata only, for workspace owners and
 // administrators. Tokens are never returned.
 func (s *Service) ListInvitations(ctx context.Context, actorUserID, workspaceID string) ([]Invitation, error) {
+	items, _, err := s.ListInvitationsPage(ctx, actorUserID, workspaceID, "", 200)
+	return items, err
+}
+
+// ListInvitationsPage returns one newest-first keyset page. afterInvitationID is
+// the last ID of the previous page; an empty value starts at the newest. The
+// boolean reports whether another page exists.
+func (s *Service) ListInvitationsPage(ctx context.Context, actorUserID, workspaceID, afterInvitationID string, limit int) ([]Invitation, bool, error) {
 	actorID, err := parseUserID(actorUserID)
 	if err != nil {
-		return nil, ErrUnauthenticated
+		return nil, false, ErrUnauthenticated
 	}
 	workspaceID, err = parseWorkspaceID(workspaceID)
 	if err != nil {
-		return nil, ErrInvalidWorkspaceID
+		return nil, false, ErrInvalidWorkspaceID
+	}
+	if limit < 1 || limit > 200 {
+		return nil, false, ErrInvalidInvitation
+	}
+	if afterInvitationID != "" {
+		parsed, err := uuid.Parse(afterInvitationID)
+		if err != nil || parsed.String() != afterInvitationID {
+			return nil, false, ErrInvalidInvitation
+		}
 	}
 	var items []Invitation
+	hasMore := false
 	err = s.withWriteTransaction(ctx, func(tx *sql.Tx) error {
 		if err := requireActiveUser(ctx, tx, s.driver, actorID); err != nil {
 			return err
@@ -231,7 +249,15 @@ func (s *Service) ListInvitations(ctx context.Context, actorUserID, workspaceID 
 		if actorRole != RoleOwner && actorRole != RoleAdministrator {
 			return ErrForbidden
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT invitation_id, role, created_by, created_at_ms, expires_at_ms, redeemed_at_ms, revoked_at_ms, email FROM registry_workspace_invitations WHERE workspace_id = `+bind(s.driver, 1)+` ORDER BY invitation_id DESC LIMIT 200`, workspaceID)
+		query := `SELECT invitation_id, role, created_by, created_at_ms, expires_at_ms, redeemed_at_ms, revoked_at_ms, email FROM registry_workspace_invitations WHERE workspace_id = ` + bind(s.driver, 1)
+		args := []any{workspaceID}
+		if afterInvitationID != "" {
+			query += ` AND invitation_id < ` + bind(s.driver, 2)
+			args = append(args, afterInvitationID)
+		}
+		query += ` ORDER BY invitation_id DESC LIMIT ` + bind(s.driver, len(args)+1)
+		args = append(args, limit+1)
+		rows, err := tx.QueryContext(ctx, query, args...)
 		if err != nil {
 			return errors.New("invitations could not be listed")
 		}
@@ -259,9 +285,16 @@ func (s *Service) ListInvitations(ctx context.Context, actorUserID, workspaceID 
 			}
 			items = append(items, item)
 		}
-		return rows.Err()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if len(items) > limit {
+			items = items[:limit]
+			hasMore = true
+		}
+		return nil
 	})
-	return items, err
+	return items, hasMore, err
 }
 
 // RevokeInvitation is idempotent for pending invitations.
