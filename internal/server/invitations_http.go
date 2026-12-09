@@ -3,6 +3,7 @@ package server
 import (
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -35,7 +36,9 @@ type invitationResponse struct {
 }
 
 type invitationListResponse struct {
-	Invitations []invitationResponse `json:"invitations"`
+	Invitations      []invitationResponse `json:"invitations"`
+	HasMore          bool                 `json:"has_more"`
+	NextInvitationID string               `json:"next_invitation_id,omitempty"`
 }
 
 type invitationTokenRequest struct {
@@ -153,14 +156,41 @@ func (h *authHTTP) listInvitations(response http.ResponseWriter, request *http.R
 	if !ok {
 		return
 	}
-	items, err := h.workspaces.ListInvitations(request.Context(), session.UserID, chi.URLParam(request, "workspaceID"))
+	query := request.URL.Query()
+	for name, values := range query {
+		if (name != "after_invitation_id" && name != "limit") || len(values) != 1 {
+			writeAPIError(response, http.StatusBadRequest, "invalid_request")
+			return
+		}
+	}
+	after := ""
+	if values, exists := query["after_invitation_id"]; exists {
+		after = values[0]
+		if strings.TrimSpace(after) == "" {
+			writeAPIError(response, http.StatusBadRequest, "invalid_request")
+			return
+		}
+	}
+	limit := 200
+	if values, exists := query["limit"]; exists {
+		parsed, err := strconv.Atoi(values[0])
+		if err != nil || parsed < 1 || parsed > 200 {
+			writeAPIError(response, http.StatusBadRequest, "invalid_request")
+			return
+		}
+		limit = parsed
+	}
+	items, hasMore, err := h.workspaces.ListInvitationsPage(request.Context(), session.UserID, chi.URLParam(request, "workspaceID"), after, limit)
 	if err != nil {
 		writeInvitationError(response, err)
 		return
 	}
-	result := invitationListResponse{Invitations: make([]invitationResponse, 0, len(items))}
+	result := invitationListResponse{Invitations: make([]invitationResponse, 0, len(items)), HasMore: hasMore}
 	for _, item := range items {
 		result.Invitations = append(result.Invitations, invitationResponse{InvitationID: item.ID, Role: item.Role, State: item.State, CreatedBy: item.CreatedBy, CreatedAt: item.CreatedAt.Format(time.RFC3339Nano), ExpiresAt: item.ExpiresAt.Format(time.RFC3339Nano), Email: item.Email})
+	}
+	if hasMore && len(items) > 0 {
+		result.NextInvitationID = items[len(items)-1].ID
 	}
 	writeJSON(response, http.StatusOK, result)
 }
