@@ -2,6 +2,7 @@ package artifacts
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"time"
 )
@@ -63,28 +64,39 @@ func (s *Service) expireIncompleteUploads(ctx context.Context, now time.Time, li
 	if err := rows.Close(); err != nil {
 		return 0, errors.New("artifact expiration candidates could not be closed")
 	}
-	count := 0
-	for _, item := range candidates {
-		expiry, err := time.Parse(time.RFC3339Nano, item.expiry)
-		if err != nil {
-			return count, errors.New("artifact expiration candidate has an invalid expiry")
-		}
-		if now.Before(expiry) {
-			continue
-		}
-		update := `UPDATE registry_generic_upload_sessions SET status = 'expired', upload_claim_id = NULL, updated_at = ` + bind(s.driver, 1) +
-			` WHERE upload_session_id = ` + bind(s.driver, 2) + ` AND expires_at = ` + bind(s.driver, 3) + ` AND status IN ('receiving', 'uploading')`
-		result, err := s.db.ExecContext(ctx, update, now.UTC().Format(time.RFC3339Nano), item.id, item.expiry)
-		if err != nil {
-			return count, errors.New("artifact expiration could not be recorded")
-		}
-		changed, err := result.RowsAffected()
-		if err != nil {
-			return count, errors.New("artifact expiration result could not be checked")
-		}
-		count += int(changed)
+	if len(candidates) == 0 {
+		return 0, nil
 	}
-	return count, nil
+	// Publish reads and rewrites the same receipts inside the installation
+	// write transaction. Expiration takes that lock as well, so a publication
+	// cannot observe a receipt after its file was expired without the
+	// version being rejected. The comparison predicates revalidate each row
+	// against what was read before the lock was acquired.
+	count := 0
+	err = s.repositories.WithInstallationWriteTransaction(ctx, func(tx *sql.Tx) error {
+		for _, item := range candidates {
+			expiry, err := time.Parse(time.RFC3339Nano, item.expiry)
+			if err != nil {
+				return errors.New("artifact expiration candidate has an invalid expiry")
+			}
+			if now.Before(expiry) {
+				continue
+			}
+			update := `UPDATE registry_generic_upload_sessions SET status = 'expired', upload_claim_id = NULL, updated_at = ` + bind(s.driver, 1) +
+				` WHERE upload_session_id = ` + bind(s.driver, 2) + ` AND expires_at = ` + bind(s.driver, 3) + ` AND status IN ('receiving', 'uploading')`
+			result, err := tx.ExecContext(ctx, update, now.UTC().Format(time.RFC3339Nano), item.id, item.expiry)
+			if err != nil {
+				return errors.New("artifact expiration could not be recorded")
+			}
+			changed, err := result.RowsAffected()
+			if err != nil {
+				return errors.New("artifact expiration result could not be checked")
+			}
+			count += int(changed)
+		}
+		return nil
+	})
+	return count, err
 }
 
 // expireUploadedUploads releases uploaded receipts that were never published.
@@ -117,27 +129,37 @@ func (s *Service) expireUploadedUploads(ctx context.Context, now time.Time, limi
 	if err := rows.Close(); err != nil {
 		return 0, errors.New("uploaded artifact expiration candidates could not be closed")
 	}
-	count := 0
-	for _, item := range candidates {
-		updated, err := time.Parse(time.RFC3339Nano, item.updated)
-		if err != nil {
-			return count, errors.New("uploaded artifact expiration candidate has an invalid timestamp")
-		}
-		if updated.After(cutoffTime) {
-			continue
-		}
-		update := `UPDATE registry_generic_upload_sessions
-			SET status = 'expired', object_sha256 = NULL, object_size = NULL, upload_claim_id = NULL, updated_at = ` + bind(s.driver, 1) +
-			` WHERE upload_session_id = ` + bind(s.driver, 2) + ` AND status = 'uploaded' AND updated_at = ` + bind(s.driver, 3)
-		result, err := s.db.ExecContext(ctx, update, now.UTC().Format(time.RFC3339Nano), item.id, item.updated)
-		if err != nil {
-			return count, errors.New("uploaded artifact expiration could not be recorded")
-		}
-		changed, err := result.RowsAffected()
-		if err != nil {
-			return count, errors.New("uploaded artifact expiration result could not be checked")
-		}
-		count += int(changed)
+	if len(candidates) == 0 {
+		return 0, nil
 	}
-	return count, nil
+	// A publisher may be reading these receipts to complete a version. The
+	// shared installation lock serializes both writers, and the predicate
+	// revalidates that the receipt is still the stale uploaded row that was
+	// selected; a receipt published in the meantime is left untouched.
+	count := 0
+	err = s.repositories.WithInstallationWriteTransaction(ctx, func(tx *sql.Tx) error {
+		for _, item := range candidates {
+			updated, err := time.Parse(time.RFC3339Nano, item.updated)
+			if err != nil {
+				return errors.New("uploaded artifact expiration candidate has an invalid timestamp")
+			}
+			if updated.After(cutoffTime) {
+				continue
+			}
+			update := `UPDATE registry_generic_upload_sessions
+				SET status = 'expired', object_sha256 = NULL, object_size = NULL, upload_claim_id = NULL, updated_at = ` + bind(s.driver, 1) +
+				` WHERE upload_session_id = ` + bind(s.driver, 2) + ` AND status = 'uploaded' AND updated_at = ` + bind(s.driver, 3)
+			result, err := tx.ExecContext(ctx, update, now.UTC().Format(time.RFC3339Nano), item.id, item.updated)
+			if err != nil {
+				return errors.New("uploaded artifact expiration could not be recorded")
+			}
+			changed, err := result.RowsAffected()
+			if err != nil {
+				return errors.New("uploaded artifact expiration result could not be checked")
+			}
+			count += int(changed)
+		}
+		return nil
+	})
+	return count, err
 }

@@ -679,6 +679,7 @@ func TestGenericArtifactPublishesZeroByteFile(t *testing.T) {
 
 type artifactFixture struct {
 	db                *sql.DB
+	dsn               string
 	service           *Service
 	storage           *countingStorage
 	repositoryService *repositories.Service
@@ -763,6 +764,7 @@ func newArtifactFixture(t *testing.T) artifactFixture {
 
 	fixture := artifactFixture{
 		db:           db,
+		dsn:          dbConfig.DatabaseDSN,
 		userIDs:      make(map[string]string),
 		workspaceID:  uuid.NewString(),
 		repositoryID: uuid.NewString(),

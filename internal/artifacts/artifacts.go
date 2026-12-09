@@ -644,6 +644,12 @@ func (s *Service) Publish(
 			if err != nil {
 				return err
 			}
+			// Revalidate the count against the receipts loaded. Expiration now
+			// shares the installation lock, but a receipt missing here would
+			// still publish a version without a declared file.
+			if len(files) != uploadedCount {
+				return ErrVersionIncomplete
+			}
 			for index := range files {
 				fileID, idErr := uuid.NewV7()
 				if idErr != nil {
