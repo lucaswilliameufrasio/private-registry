@@ -60,6 +60,7 @@ const (
 	manifestVersion  = 1
 	maxManifestBytes = 256 << 20
 	maxDumpBytes     = 64 << 30
+	listPageTimeout  = 30 * time.Second
 )
 
 var backupIDPattern = regexp.MustCompile(`^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}$`)
@@ -141,7 +142,11 @@ func (b Bucket) list(ctx context.Context, prefix string) (map[string]int64, erro
 	found := make(map[string]int64)
 	paginator := s3.NewListObjectsV2Paginator(b.Client, &s3.ListObjectsV2Input{Bucket: aws.String(b.Name), Prefix: aws.String(b.key(prefix))})
 	for paginator.HasMorePages() {
-		page, err := paginator.NextPage(ctx)
+		// Each page gets its own budget so a large listing is not cut off by a
+		// single deadline covering every page.
+		pageContext, cancel := context.WithTimeout(ctx, listPageTimeout)
+		page, err := paginator.NextPage(pageContext)
+		cancel()
 		if err != nil {
 			return nil, err
 		}
