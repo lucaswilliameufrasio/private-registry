@@ -151,17 +151,19 @@ function pagedTable(headers, fetchPage) {
   return { node: el("div", {}, tableHost, button), load, rows };
 }
 
+// findInPages walks the whole cursor until it finds the item or the server
+// reports the end of the list. A fixed page cap hid items that the list itself
+// had already shown: opening them reported "not found" after page 20.
 async function findInPages(path, key, cursorParam, idField, id) {
   let cursor = "";
-  for (let page = 0; page < 20; page++) {
+  for (;;) {
     const suffix = cursor ? "&" + cursorParam + "=" + encodeURIComponent(cursor) : "";
     const data = await when(api("GET", path + "?limit=100" + suffix));
     const found = data[key].find((item) => item[idField] === id);
     if (found) return found;
-    if (!data.has_more) return null;
+    if (!data.has_more || !data.next_cursor || data.next_cursor === cursor) return null;
     cursor = data.next_cursor;
   }
-  return null;
 }
 
 function secret(title, value, note) {
