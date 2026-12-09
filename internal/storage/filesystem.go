@@ -107,10 +107,15 @@ func (s *FileSystem) Put(
 	}()
 
 	digest := sha256.New()
-	limited := &io.LimitedReader{R: contextReader{ctx: ctx, reader: source}, N: maxBytes + 1}
+	source, stopSource := cancelableSource(ctx, source)
+	defer stopSource()
+	limited := &io.LimitedReader{R: source, N: maxBytes + 1}
 	size, copyErr := io.Copy(io.MultiWriter(temporary, digest), limited)
 	if copyErr != nil {
 		_ = temporary.Close()
+		if err := ctx.Err(); err != nil {
+			return ObjectInfo{}, err
+		}
 		return ObjectInfo{}, errors.Join(errors.New("object stream could not be staged"), copyErr)
 	}
 	if size > maxBytes {
