@@ -80,12 +80,13 @@ type muiraLogin struct {
 }
 
 type muiraState struct {
-	State    string      `json:"s"`
-	Nonce    string      `json:"n"`
-	Verifier string      `json:"v"`
-	Intent   MuiraIntent `json:"i"`
-	UserID   string      `json:"u,omitempty"`
-	Expires  int64       `json:"e"`
+	State     string      `json:"s"`
+	Nonce     string      `json:"n"`
+	Verifier  string      `json:"v"`
+	Intent    MuiraIntent `json:"i"`
+	UserID    string      `json:"u,omitempty"`
+	SessionID string      `json:"d,omitempty"`
+	Expires   int64       `json:"e"`
 }
 
 // EnableMuira performs discovery once and makes the Muira routes usable. Local
@@ -130,20 +131,22 @@ func (s *Service) MuiraEnabled() bool {
 
 // BeginMuiraLogin starts an anonymous sign-in attempt.
 func (s *Service) BeginMuiraLogin(ctx context.Context) (MuiraStart, error) {
-	return s.beginMuira(ctx, MuiraIntentLogin, "")
+	return s.beginMuira(ctx, MuiraIntentLogin, "", "")
 }
 
 // BeginMuiraLink starts linking for an account the caller has already
-// authenticated (the HTTP boundary requires a recent local MFA).
-func (s *Service) BeginMuiraLink(ctx context.Context, userID string) (MuiraStart, error) {
+// authenticated (the HTTP boundary requires a recent local MFA). The session
+// that started the attempt is sealed so the callback cannot be completed by a
+// different session of the same account.
+func (s *Service) BeginMuiraLink(ctx context.Context, userID, sessionID string) (MuiraStart, error) {
 	parsed, err := uuid.Parse(userID)
-	if err != nil || parsed == uuid.Nil || parsed.String() != userID {
+	if err != nil || parsed == uuid.Nil || parsed.String() != userID || sessionID == "" || len(sessionID) > 200 {
 		return MuiraStart{}, ErrMuiraInvalid
 	}
-	return s.beginMuira(ctx, MuiraIntentLink, userID)
+	return s.beginMuira(ctx, MuiraIntentLink, userID, sessionID)
 }
 
-func (s *Service) beginMuira(ctx context.Context, intent MuiraIntent, userID string) (MuiraStart, error) {
+func (s *Service) beginMuira(ctx context.Context, intent MuiraIntent, userID, sessionID string) (MuiraStart, error) {
 	if err := s.validate(ctx); err != nil {
 		return MuiraStart{}, err
 	}
@@ -159,7 +162,7 @@ func (s *Service) beginMuira(ctx context.Context, intent MuiraIntent, userID str
 		return MuiraStart{}, ErrUnavailable
 	}
 	verifier := oauth2.GenerateVerifier()
-	plaintext, err := json.Marshal(muiraState{State: state, Nonce: nonce, Verifier: verifier, Intent: intent, UserID: userID, Expires: time.Now().Add(muiraStateLifetime).Unix()})
+	plaintext, err := json.Marshal(muiraState{State: state, Nonce: nonce, Verifier: verifier, Intent: intent, UserID: userID, SessionID: sessionID, Expires: time.Now().Add(muiraStateLifetime).Unix()})
 	if err != nil {
 		return MuiraStart{}, ErrUnavailable
 	}
@@ -238,7 +241,7 @@ func (s *Service) CompleteMuira(ctx context.Context, sealedState, state, code, b
 		}
 		// The session that finishes the link must be the fully authenticated
 		// account that started it.
-		if session.Level != sessions.LevelMFA || session.UserID != attempt.UserID {
+		if session.Level != sessions.LevelMFA || session.UserID != attempt.UserID || session.ID != attempt.SessionID {
 			return MuiraCompletion{}, ErrRejected
 		}
 		if err := s.linkMuiraIdentity(ctx, session.UserID, session.UserID, subject); err != nil {
@@ -255,7 +258,7 @@ func (s *Service) CompleteMuira(ctx context.Context, sealedState, state, code, b
 	if err != nil {
 		return MuiraCompletion{}, ErrUnavailable
 	}
-	result, err := s.issuePrimarySession(ctx, userID, requiresMFA)
+	result, err := s.issuePrimarySession(ctx, userID, requiresMFA, nil, nil)
 	if err != nil {
 		return MuiraCompletion{}, err
 	}
@@ -372,6 +375,9 @@ func (s *Service) linkMuiraIdentity(ctx context.Context, actorUserID, userID, su
 			_ = tx.Rollback()
 		}
 	}()
+	if err := database.ReserveWrite(ctx, tx, s.driver); err != nil {
+		return ErrUnavailable
+	}
 	if err := s.insertMuiraIdentity(ctx, tx, userID, subject, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 		return err
 	}
@@ -385,10 +391,15 @@ func (s *Service) linkMuiraIdentity(ctx context.Context, actorUserID, userID, su
 }
 
 // insertMuiraIdentity enforces one Muira identity per account and one account
-// per Muira subject for the configured issuer.
+// per Muira subject for the configured issuer. The account row is locked so two
+// concurrent links with different subjects cannot both observe an unlinked
+// account and insert.
 func (s *Service) insertMuiraIdentity(ctx context.Context, tx *sql.Tx, userID, subject, now string) error {
 	if !validMuiraSubject(subject) {
 		return ErrMuiraInvalid
+	}
+	if err := s.lockUserAccount(ctx, tx, userID); err != nil {
+		return err
 	}
 	var taken bool
 	query := `SELECT EXISTS (SELECT 1 FROM registry_external_identities WHERE provider_id = 'muira' AND issuer = ` + bind(s.driver, 1) + ` AND (subject = ` + bind(s.driver, 2) + ` OR user_id = ` + bind(s.driver, 3) + `))`

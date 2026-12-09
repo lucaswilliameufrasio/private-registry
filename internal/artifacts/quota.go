@@ -4,14 +4,15 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"time"
 )
 
 // checkGenericQuota runs under the repository write transaction's shared
 // installation lock. Upload-session insertion is the reservation; rejected or
 // expired sessions release it, while uploaded and published sessions retain it.
 // Workspace accounting also includes the implemented Go, Cargo, npm and Pub
-// catalog entries and their applicable reservations, and OCI blobs and
-// manifests.
+// catalog entries and their applicable reservations, OCI blobs, manifests and
+// pending review documents.
 func (s *Service) checkGenericQuota(ctx context.Context, tx *sql.Tx, workspaceID, repositoryID string, size int64) error {
 	if size == 0 {
 		return nil
@@ -26,12 +27,13 @@ func (s *Service) checkGenericQuota(ctx context.Context, tx *sql.Tx, workspaceID
 	// Each published Go version owns its ZIP and separately served go.mod.
 	// Count both logical references, even when physical objects are shared.
 	var goUsage, goReserved, cargoUsage, cargoReserved, npmUsage, npmReserved, pubUsage, pubReserved, ociUsage int64
+	now := time.Now().UTC().UnixMilli()
 	if workspaceLimit.Valid {
 		query = `SELECT COALESCE(SUM(zip_size + LENGTH(mod_bytes)), 0) FROM registry_go_module_versions WHERE workspace_id = ` + bind(s.driver, 1)
 		if err := tx.QueryRowContext(ctx, query, workspaceID).Scan(&goUsage); err != nil || goUsage < 0 {
 			return errors.New("workspace quota accounting could not be checked")
 		}
-		query = `SELECT COALESCE(SUM(zip_size + LENGTH(mod_bytes)), 0) FROM registry_go_upload_sessions WHERE workspace_id = ` + bind(s.driver, 1) + ` AND status IN ('receiving', 'uploading', 'uploaded')`
+		query = `SELECT COALESCE(SUM(zip_size + LENGTH(mod_bytes)), 0) FROM registry_go_upload_sessions WHERE workspace_id = ` + bind(s.driver, 1) + ` AND status IN ('receiving', 'uploading', 'uploaded') AND recovery_invalidated = 0`
 		if err := tx.QueryRowContext(ctx, query, workspaceID).Scan(&goReserved); err != nil || goReserved < 0 {
 			return errors.New("workspace quota reservations could not be checked")
 		}
@@ -39,27 +41,27 @@ func (s *Service) checkGenericQuota(ctx context.Context, tx *sql.Tx, workspaceID
 		if err := tx.QueryRowContext(ctx, query, workspaceID).Scan(&cargoUsage); err != nil || cargoUsage < 0 {
 			return errors.New("workspace Cargo quota usage could not be checked")
 		}
-		query = `SELECT COALESCE(SUM(archive_size), 0) FROM registry_cargo_reservations WHERE workspace_id = ` + bind(s.driver, 1) + ` AND status IN ('reserved', 'uploading', 'uploaded') AND NOT EXISTS (SELECT 1 FROM registry_cargo_publications p WHERE p.reservation_id = registry_cargo_reservations.reservation_id)`
-		if err := tx.QueryRowContext(ctx, query, workspaceID).Scan(&cargoReserved); err != nil || cargoReserved < 0 {
+		query = `SELECT COALESCE(SUM(archive_size), 0) FROM registry_cargo_reservations WHERE workspace_id = ` + bind(s.driver, 1) + ` AND status IN ('reserved', 'uploading', 'uploaded') AND NOT EXISTS (SELECT 1 FROM registry_cargo_publications p WHERE p.reservation_id = registry_cargo_reservations.reservation_id) AND (status = 'uploaded' OR expires_at_ms > ` + bind(s.driver, 2) + `)`
+		if err := tx.QueryRowContext(ctx, query, workspaceID, now).Scan(&cargoReserved); err != nil || cargoReserved < 0 {
 			return errors.New("workspace Cargo quota reservations could not be checked")
 		}
 		query = `SELECT COALESCE(SUM(tarball_size), 0) FROM registry_npm_versions WHERE workspace_id = ` + bind(s.driver, 1)
 		if err := tx.QueryRowContext(ctx, query, workspaceID).Scan(&npmUsage); err != nil || npmUsage < 0 {
 			return errors.New("workspace npm quota usage could not be checked")
 		}
-		query = `SELECT COALESCE(SUM(tarball_size), 0) FROM registry_npm_reservations WHERE workspace_id = ` + bind(s.driver, 1) + ` AND status IN ('reserved', 'uploading', 'uploaded') AND NOT EXISTS (SELECT 1 FROM registry_npm_publications p WHERE p.reservation_id = registry_npm_reservations.reservation_id)`
-		if err := tx.QueryRowContext(ctx, query, workspaceID).Scan(&npmReserved); err != nil || npmReserved < 0 {
+		query = `SELECT COALESCE(SUM(tarball_size), 0) FROM registry_npm_reservations WHERE workspace_id = ` + bind(s.driver, 1) + ` AND status IN ('reserved', 'uploading', 'uploaded') AND NOT EXISTS (SELECT 1 FROM registry_npm_publications p WHERE p.reservation_id = registry_npm_reservations.reservation_id) AND (status = 'uploaded' OR expires_at_ms > ` + bind(s.driver, 2) + `)`
+		if err := tx.QueryRowContext(ctx, query, workspaceID, now).Scan(&npmReserved); err != nil || npmReserved < 0 {
 			return errors.New("workspace npm quota reservations could not be checked")
 		}
 		query = `SELECT COALESCE(SUM(tarball_size), 0) FROM registry_pub_versions WHERE workspace_id = ` + bind(s.driver, 1)
 		if err := tx.QueryRowContext(ctx, query, workspaceID).Scan(&pubUsage); err != nil || pubUsage < 0 {
 			return errors.New("workspace Pub quota usage could not be checked")
 		}
-		query = `SELECT COALESCE(SUM(tarball_size), 0) FROM registry_pub_reservations WHERE workspace_id = ` + bind(s.driver, 1) + ` AND status IN ('reserved', 'uploading', 'uploaded') AND NOT EXISTS (SELECT 1 FROM registry_pub_publications p WHERE p.reservation_id = registry_pub_reservations.reservation_id)`
-		if err := tx.QueryRowContext(ctx, query, workspaceID).Scan(&pubReserved); err != nil || pubReserved < 0 {
+		query = `SELECT COALESCE(SUM(tarball_size), 0) FROM registry_pub_reservations WHERE workspace_id = ` + bind(s.driver, 1) + ` AND status IN ('reserved', 'uploading', 'uploaded') AND NOT EXISTS (SELECT 1 FROM registry_pub_publications p WHERE p.reservation_id = registry_pub_reservations.reservation_id) AND (status = 'uploaded' OR expires_at_ms > ` + bind(s.driver, 2) + `)`
+		if err := tx.QueryRowContext(ctx, query, workspaceID, now).Scan(&pubReserved); err != nil || pubReserved < 0 {
 			return errors.New("workspace Pub quota reservations could not be checked")
 		}
-		var ociBlobs, ociManifests int64
+		var ociBlobs, ociManifests, ociReviews int64
 		query = `SELECT COALESCE(SUM(size_bytes), 0) FROM registry_oci_blobs WHERE workspace_id = ` + bind(s.driver, 1)
 		if err := tx.QueryRowContext(ctx, query, workspaceID).Scan(&ociBlobs); err != nil || ociBlobs < 0 {
 			return errors.New("workspace OCI quota usage could not be checked")
@@ -68,7 +70,13 @@ func (s *Service) checkGenericQuota(ctx context.Context, tx *sql.Tx, workspaceID
 		if err := tx.QueryRowContext(ctx, query, workspaceID).Scan(&ociManifests); err != nil || ociManifests < 0 || ociManifests > (1<<62)-ociBlobs {
 			return errors.New("workspace OCI quota usage could not be checked")
 		}
-		ociUsage = ociBlobs + ociManifests
+		// A pending OCI review reserves the document that will become a
+		// manifest on approval, so every shared checker must see it too.
+		query = `SELECT COALESCE(SUM(LENGTH(content)), 0) FROM registry_oci_reviews WHERE workspace_id = ` + bind(s.driver, 1) + ` AND status = 'pending'`
+		if err := tx.QueryRowContext(ctx, query, workspaceID).Scan(&ociReviews); err != nil || ociReviews < 0 || ociReviews > (1<<62)-ociBlobs-ociManifests {
+			return errors.New("workspace OCI review quota usage could not be checked")
+		}
+		ociUsage = ociBlobs + ociManifests + ociReviews
 	}
 	for _, limit := range []struct {
 		value      sql.NullInt64

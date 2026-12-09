@@ -24,6 +24,11 @@ func acquireMigrationLock(
 	databaseDSN string,
 ) (func() error, error) {
 	if driver == config.Postgres {
+		// The advisory lock pins one pooled connection for the whole migration,
+		// while goose and the metadata helpers need a second one.
+		if db.Stats().MaxOpenConnections == 1 {
+			return nil, errors.New("PostgreSQL migration requires at least two database connections")
+		}
 		locker, err := lock.NewPostgresSessionLocker(
 			lock.WithLockID(postgresMigrationLockID),
 			lock.WithLockTimeout(1, 60),

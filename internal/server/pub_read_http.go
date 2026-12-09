@@ -106,7 +106,12 @@ func (h *authHTTP) pubArchive(response http.ResponseWriter, request *http.Reques
 	if !ok {
 		return
 	}
-	token, ok := h.npmReadCredential(response, request, workspace, repository)
+	var token string
+	if strings.HasPrefix(request.Header.Get("Authorization"), "Bearer prpw_") {
+		token, ok = h.pubWriteCredential(response, request, workspace, repository)
+	} else {
+		token, ok = h.npmReadCredential(response, request, workspace, repository)
+	}
 	if !ok {
 		return
 	}

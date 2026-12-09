@@ -30,6 +30,13 @@ func TestValidateManifestDependencyIdentities(t *testing.T) {
 	}
 }
 
+func TestValidateManifestDependencyIdentitiesRejectsLegacyTables(t *testing.T) {
+	manifest := []byte("[package]\nname = \"parent\"\nversion = \"1.0.0\"\n[dev_dependencies]\nsneaky = \"1\"\n")
+	if err := ValidateManifestDependencyIdentities(manifest, []byte(`{"deps":[]}`)); err == nil {
+		t.Fatal("legacy underscore dependency table was silently ignored")
+	}
+}
+
 func TestNormalizeRequirementDoesNotStripCaretFromComparators(t *testing.T) {
 	if normalizeRequirement("^>=1") == normalizeRequirement(">=1") {
 		t.Fatal("invalid caret comparator was treated as a valid comparator")

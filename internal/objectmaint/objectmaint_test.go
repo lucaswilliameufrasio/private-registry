@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -216,4 +217,95 @@ func TestInstanceLockExcludesASecondHolder(t *testing.T) {
 		t.Fatalf("lock after release: %v", err)
 	}
 	_ = second.Release()
+}
+
+func TestRequirePresentFindsEveryRequiredObject(t *testing.T) {
+	ctx := context.Background()
+	store, err := storage.NewFileSystem(filepath.Join(t.TempDir(), "objects"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspace := "018f0000-0000-7000-8000-000000000001"
+	info, err := store.Put(ctx, workspace, bytes.NewReader([]byte("present")), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	required := map[storage.ObjectKey]struct{}{info.Key: {}}
+	if err := objectmaint.RequirePresent(ctx, store, required); err != nil {
+		t.Fatalf("present object was reported missing: %v", err)
+	}
+	missing, err := storage.NewObjectKey(workspace, digestOf([]byte("missing")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	required[missing] = struct{}{}
+	if err := objectmaint.RequirePresent(ctx, store, required); err == nil {
+		t.Fatal("missing required object was accepted")
+	}
+}
+
+// uncheckedDriver reads stored objects without verifying their digest, so the
+// content check inside RequirePresent is what rejects a corrupted object
+// instead of the storage driver hiding the defect.
+type uncheckedDriver struct {
+	store *storage.FileSystem
+	root  string
+}
+
+func (d uncheckedDriver) Put(ctx context.Context, workspaceID string, source io.Reader, maxBytes int64) (storage.ObjectInfo, error) {
+	return d.store.Put(ctx, workspaceID, source, maxBytes)
+}
+
+func (d uncheckedDriver) Open(ctx context.Context, key storage.ObjectKey) (io.ReadCloser, storage.ObjectInfo, error) {
+	path := filepath.Join(d.root, "objects", "workspaces", key.WorkspaceID, key.SHA256[:2], key.SHA256)
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, storage.ObjectInfo{}, err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return nil, storage.ObjectInfo{}, err
+	}
+	return file, storage.ObjectInfo{Key: key, Size: info.Size()}, nil
+}
+
+func (d uncheckedDriver) OpenRange(ctx context.Context, key storage.ObjectKey, offset int64, length int64) (io.ReadCloser, storage.ObjectInfo, error) {
+	return nil, storage.ObjectInfo{}, errors.New("range reads are not used")
+}
+
+func (d uncheckedDriver) Delete(ctx context.Context, key storage.ObjectKey) error {
+	return d.store.Delete(ctx, key)
+}
+
+func (d uncheckedDriver) Walk(ctx context.Context, visit func(storage.ListedObject) error) error {
+	return d.store.Walk(ctx, visit)
+}
+
+func TestRequirePresentRejectsCorruptedObject(t *testing.T) {
+	ctx := context.Background()
+	root := filepath.Join(t.TempDir(), "objects")
+	store, err := storage.NewFileSystem(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspace := "018f0000-0000-7000-8000-000000000001"
+	content := []byte("published bytes")
+	info, err := store.Put(ctx, workspace, bytes.NewReader(content), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	required := map[storage.ObjectKey]struct{}{info.Key: {}}
+	driver := uncheckedDriver{store: store, root: root}
+	if err := objectmaint.RequirePresent(ctx, driver, required); err != nil {
+		t.Fatalf("intact object was rejected: %v", err)
+	}
+	path := filepath.Join(root, "objects", "workspaces", workspace, info.Key.SHA256[:2], info.Key.SHA256)
+	// Same length as the published content: only the digest can tell them apart.
+	if err := os.WriteFile(path, []byte("tampered bytes!"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := objectmaint.RequirePresent(ctx, driver, required); err == nil {
+		t.Fatal("corrupted required object was accepted")
+	}
 }

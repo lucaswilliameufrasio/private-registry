@@ -6,7 +6,9 @@ package objectmaint
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -67,8 +69,18 @@ func RequiredObjectsTx(ctx context.Context, tx *sql.Tx) (map[storage.ObjectKey]s
 	return collectReferences(ctx, tx, requiredQueries)
 }
 
+// RequiredObjects reads the objects the database must have to be served, in
+// one read transaction.
+func RequiredObjects(ctx context.Context, db *sql.DB, driver config.DatabaseDriver) (map[storage.ObjectKey]struct{}, error) {
+	return readObjects(ctx, db, driver, requiredQueries)
+}
+
 // ReferencedObjects reads every object reference in one read transaction.
 func ReferencedObjects(ctx context.Context, db *sql.DB, driver config.DatabaseDriver) (map[storage.ObjectKey]struct{}, error) {
+	return readObjects(ctx, db, driver, referenceQueries)
+}
+
+func readObjects(ctx context.Context, db *sql.DB, driver config.DatabaseDriver, queries []string) (map[storage.ObjectKey]struct{}, error) {
 	if db == nil || ctx == nil {
 		return nil, errors.New("object reference parameters are invalid")
 	}
@@ -81,7 +93,7 @@ func ReferencedObjects(ctx context.Context, db *sql.DB, driver config.DatabaseDr
 		return nil, errors.New("object references could not be read")
 	}
 	defer func() { _ = tx.Rollback() }()
-	return ReferencedObjectsTx(ctx, tx)
+	return collectReferences(ctx, tx, queries)
 }
 
 // ReferencedObjectsTx reads every object reference inside the caller's
@@ -224,6 +236,66 @@ func Copy(ctx context.Context, source, destination storage.Driver, maxObjectByte
 		return nil
 	})
 	return report, err
+}
+
+// RequirePresent fails unless every required object is present in store and
+// its content hashes to its key. It is meant for an offline migration that
+// must not report success while the database names an object the destination
+// does not hold, or holds corrupted.
+func RequirePresent(ctx context.Context, store storage.Driver, required map[storage.ObjectKey]struct{}) error {
+	if ctx == nil || store == nil {
+		return errors.New("object presence parameters are invalid")
+	}
+	walker, ok := store.(storage.Walker)
+	if !ok {
+		return errors.New("object storage cannot be listed")
+	}
+	listed := make(map[storage.ObjectKey]int64, len(required))
+	err := walker.Walk(ctx, func(object storage.ListedObject) error {
+		if _, needed := required[object.Key]; needed {
+			listed[object.Key] = object.Size
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	var missing int
+	var first storage.ObjectKey
+	for key := range required {
+		if _, ok := listed[key]; ok {
+			continue
+		}
+		if missing == 0 {
+			first = key
+		}
+		missing++
+	}
+	if missing > 0 {
+		return fmt.Errorf("destination is missing %d object(s) the database requires, starting with %s/%s", missing, first.WorkspaceID, first.SHA256)
+	}
+	// A listed key proves only that an entry exists. Read every required
+	// object and compare its bytes with the key; a truncated or replaced
+	// object would otherwise be served as if it were the published content.
+	hasher := sha256.New()
+	for key := range required {
+		size := listed[key]
+		reader, info, err := store.Open(ctx, key)
+		if err != nil {
+			return fmt.Errorf("destination object %s/%s could not be read or failed verification: %w", key.WorkspaceID, key.SHA256, err)
+		}
+		written, readErr := io.Copy(hasher, io.LimitReader(reader, size+1))
+		closeErr := reader.Close()
+		digest := hex.EncodeToString(hasher.Sum(nil))
+		hasher.Reset()
+		if readErr != nil || closeErr != nil {
+			return fmt.Errorf("destination object %s/%s could not be verified: %w", key.WorkspaceID, key.SHA256, errors.Join(readErr, closeErr))
+		}
+		if written != size || info.Size != size || digest != key.SHA256 {
+			return fmt.Errorf("destination object %s/%s does not match its key; the destination holds corrupted content", key.WorkspaceID, key.SHA256)
+		}
+	}
+	return nil
 }
 
 func requireKnownSchema(ctx context.Context, tx *sql.Tx) error {

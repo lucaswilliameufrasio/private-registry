@@ -217,18 +217,28 @@ func prepareMigrationMetadata(
 			return errors.New("migration checksum history could not be read")
 		}
 	}
+	// Only a migration that the database already applied is immutable. A
+	// pending migration may still be corrected before it runs, so its recorded
+	// checksum follows the current source instead of pinning the first copy.
 	for version := range appliedVersions {
-		if _, ok := storedChecksums[version]; !ok {
+		stored, ok := storedChecksums[version]
+		if !ok {
 			return fmt.Errorf("applied migration %d has no recorded checksum", version)
 		}
-	}
-	for version, stored := range storedChecksums {
 		expected, ok := checksums[version]
 		if !ok {
 			return fmt.Errorf("migration %d is recorded in the database but missing from this binary", version)
 		}
 		if stored != expected {
 			return fmt.Errorf("migration %d checksum does not match the applied source", version)
+		}
+	}
+	// A database produced by a newer binary can hold a version this binary
+	// does not embed; refuse it even when the version is not marked applied,
+	// because it may be a backup taken mid-upgrade.
+	for version := range storedChecksums {
+		if _, ok := checksums[version]; !ok {
+			return fmt.Errorf("migration %d is recorded in the database but missing from this binary", version)
 		}
 	}
 
@@ -249,12 +259,25 @@ func prepareMigrationMetadata(
 		return errors.New("migration attempt table could not be created")
 	}
 	for version, checksum := range checksums {
-		if _, ok := storedChecksums[version]; ok {
+		stored, ok := storedChecksums[version]
+		if !ok {
+			query := `INSERT INTO registry_migration_checksums (version_id, checksum) VALUES (` + bind(driver, 1) + `, ` + bind(driver, 2) + `)`
+			if _, err := tx.ExecContext(ctx, query, version, checksum); err != nil {
+				return errors.New("migration checksum could not be recorded")
+			}
 			continue
 		}
-		query := `INSERT INTO registry_migration_checksums (version_id, checksum) VALUES (` + bind(driver, 1) + `, ` + bind(driver, 2) + `)`
-		if _, err := tx.ExecContext(ctx, query, version, checksum); err != nil {
-			return errors.New("migration checksum could not be recorded")
+		if stored == checksum {
+			continue
+		}
+		if _, applied := appliedVersions[version]; applied {
+			// Unreachable after the validation above; keep the invariant
+			// explicit so an applied migration can never be rewritten.
+			return fmt.Errorf("migration %d checksum does not match the applied source", version)
+		}
+		query := `UPDATE registry_migration_checksums SET checksum = ` + bind(driver, 1) + ` WHERE version_id = ` + bind(driver, 2)
+		if _, err := tx.ExecContext(ctx, query, checksum, version); err != nil {
+			return errors.New("migration checksum could not be updated")
 		}
 	}
 	if err := tx.Commit(); err != nil {

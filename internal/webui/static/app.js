@@ -12,6 +12,7 @@ const WRITE_KINDS = { cargo: "cargo-write", npm: "npm-write", pub: "pub-write", 
 const WRITE_TOKEN_PATHS = { cargo: "cargo-write-tokens", npm: "npm-write-tokens", pub: "pub-write-tokens", oci: "oci-write-tokens" };
 const MESSAGES = {
   authentication_failed: "Não foi possível autenticar.",
+  PASSKEY_REQUIRED: "Use sua passkey para entrar.",
   mfa_required: "Esta ação exige um segundo fator. Cadastre TOTP ou uma passkey em Conta.",
   reauthentication_required: "Por segurança, entre de novo para confirmar sua identidade.",
   csrf_failed: "Sessão inválida. Recarregue a página.",
@@ -257,7 +258,8 @@ function loginPage(params) {
   const forgot = state.methods && state.methods.email_recovery ? el("p", { class: "muted" }, el("a", { href: "#/forgot" }, "Esqueci minha senha")) : "";
   show(passwordForm, methods, forgot);
   root.append(el("div", { class: "panel" }, el("h1", {}, "Entrar"), stage));
-  if (params.get("error")) toast("A autenticação externa falhou.", true);
+  const errorCode = params.get("error");
+  if (errorCode) toast(errorCode === "PASSKEY_REQUIRED" ? MESSAGES.PASSKEY_REQUIRED : "A autenticação externa falhou.", true);
   if (params.get("stage")) nextStage(params.get("stage"));
   return root;
 }

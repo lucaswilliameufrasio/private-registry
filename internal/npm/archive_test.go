@@ -86,6 +86,7 @@ func TestInspectArchive(t *testing.T) {
 		{"data after tar", trailingTar.Bytes(), limits},
 		{"duplicate", makeArchive(t, append(entries, entries[0])), limits},
 		{"case collision", makeArchive(t, append(entries, archiveEntry{"package/SRC/INDEX.JS", tar.TypeReg, "x"})), limits},
+		{"implicit directory case collision", makeArchive(t, append(entries, archiveEntry{"package/Lib/a.js", tar.TypeReg, "x"}, archiveEntry{"package/lib/b.js", tar.TypeReg, "x"})), limits},
 		{"file before child", makeArchive(t, append(entries, archiveEntry{"package/other", tar.TypeReg, "x"}, archiveEntry{"package/other/child", tar.TypeReg, "x"})), limits},
 		{"file after child", makeArchive(t, append(entries, archiveEntry{"package/other/child", tar.TypeReg, "x"}, archiveEntry{"package/other", tar.TypeReg, "x"})), limits},
 		{"traversal", makeArchive(t, append(entries, archiveEntry{"package/../outside", tar.TypeReg, "x"})), limits},

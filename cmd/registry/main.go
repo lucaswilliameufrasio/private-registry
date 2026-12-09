@@ -428,10 +428,11 @@ func run(ctx context.Context, args []string, logger *slog.Logger) (err error) {
 		workers.Wait()
 	}()
 	replicationDone := make(chan struct{})
+	var replicationErr error
 	if replicator != nil {
 		go func() {
 			defer close(replicationDone)
-			replicator.Run(workerCtx)
+			replicationErr = replicator.Run(workerCtx)
 		}()
 	} else {
 		close(replicationDone)
@@ -450,6 +451,9 @@ func run(ctx context.Context, args []string, logger *slog.Logger) (err error) {
 	case <-replicationDone:
 	case <-time.After(replicationShutdownTimeout):
 		return errors.Join(serveErr, errors.New("SQLite replication did not finish its final upload before the shutdown deadline"))
+	}
+	if replicationErr != nil {
+		serveErr = errors.Join(serveErr, errors.New("SQLite replication did not finish its final upload"), replicationErr)
 	}
 	if serveErr != nil {
 		return errors.Join(errors.New("HTTP server failed"), serveErr)
@@ -613,6 +617,16 @@ func runRestoreDatabase(ctx context.Context, cfg config.Config, logger *slog.Log
 	return nil
 }
 
+// requireObjectStoreDirectory refuses a missing or non-directory object store
+// before FileSystem would create it. Stat intentionally resolves symlinks: an
+// installation may keep object-store as a link to a real private directory.
+func requireObjectStoreDirectory(path string) error {
+	if info, err := os.Stat(path); err != nil || !info.IsDir() {
+		return errors.New("migrate-objects requires an existing filesystem object store at " + path + "; nothing was copied")
+	}
+	return nil
+}
+
 // runObjectMaintenance runs offline object commands while holding the
 // instance lock that serve also takes.
 func runObjectMaintenance(ctx context.Context, db *sql.DB, cfg config.Config, logger *slog.Logger, command string, apply bool) (err error) {
@@ -628,7 +642,14 @@ func runObjectMaintenance(ctx context.Context, db *sql.DB, cfg config.Config, lo
 		if cfg.Storage.Driver != config.StorageS3 {
 			return errors.New("migrate-objects copies the filesystem object store into S3; configure REGISTRY_STORAGE_DRIVER=s3 and its destination first")
 		}
-		source, err := storage.NewFileSystem(filepath.Join(cfg.DataDir, "object-store"))
+		sourcePath := filepath.Join(cfg.DataDir, "object-store")
+		// NewFileSystem creates a missing root, which would turn a wrong data
+		// directory into a successful migration of an empty store. Stat follows
+		// a symlinked object-store to its target, matching NewFileSystem.
+		if err := requireObjectStoreDirectory(sourcePath); err != nil {
+			return err
+		}
+		source, err := storage.NewFileSystem(sourcePath)
 		if err != nil {
 			return err
 		}
@@ -642,7 +663,14 @@ func runObjectMaintenance(ctx context.Context, db *sql.DB, cfg config.Config, lo
 		if err != nil {
 			return err
 		}
-		logger.Info("object migration complete; the filesystem copy was kept", "objects", report.Copied, "bytes", report.Bytes)
+		required, err := objectmaint.RequiredObjects(ctx, db, cfg.DatabaseDriver)
+		if err != nil {
+			return err
+		}
+		if err := objectmaint.RequirePresent(ctx, destination, required); err != nil {
+			return err
+		}
+		logger.Info("object migration complete; the filesystem copy was kept", "objects", report.Copied, "bytes", report.Bytes, "required", len(required))
 		return nil
 	}
 	store, err := openObjectStore(cfg)
@@ -722,7 +750,7 @@ func runBackupCommand(ctx context.Context, command string, args []string, logger
 		if err != nil {
 			return err
 		}
-		logger.Info("backup verified", "id", report.ID, "objects", report.Objects, "database_bytes", report.DatabaseBytes)
+		logger.Info("backup verified", "id", report.ID, "objects", report.Objects, "database_bytes", report.DatabaseBytes, "database_references_checked", report.ReferencesChecked)
 		return nil
 	default:
 		identity, err := loadAgeIdentity(*identityPath)

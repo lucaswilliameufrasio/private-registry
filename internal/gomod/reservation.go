@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -137,7 +138,7 @@ func (s *Service) ReservePublication(ctx context.Context, actorID, workspaceID, 
 		if exists {
 			return ErrVersionExists
 		}
-		query = `SELECT upload_session_id, created_by, mod_bytes, zip_sha256, zip_size, source_time, expires_at_ms, recovery_invalidated FROM registry_go_upload_sessions WHERE repository_id = ` + s.bind(1) + ` AND module_path = ` + s.bind(2) + ` AND version = ` + s.bind(3) + ` AND status IN ('receiving', 'uploading', 'uploaded')`
+		query = `SELECT upload_session_id, created_by, mod_bytes, zip_sha256, zip_size, source_time, expires_at_ms, recovery_invalidated FROM registry_go_upload_sessions WHERE repository_id = ` + s.bind(1) + ` AND module_path = ` + s.bind(2) + ` AND version = ` + s.bind(3) + ` AND status IN ('receiving', 'uploading', 'uploaded') AND recovery_invalidated = 0`
 		var existingID, existingActor, existingDigest, existingTime string
 		var existingMod []byte
 		var existingSize, existingExpiry int64
@@ -185,6 +186,7 @@ func (s *Service) checkReservationQuota(ctx context.Context, tx *sql.Tx, workspa
 	if err := tx.QueryRowContext(ctx, query, workspaceID, repositoryID).Scan(&workspaceLimit, &repositoryLimit); err != nil {
 		return errors.New("Go upload quota policy could not be read")
 	}
+	now := time.Now().UTC().UnixMilli()
 	for _, limit := range []struct {
 		value      sql.NullInt64
 		repository bool
@@ -197,15 +199,15 @@ func (s *Service) checkReservationQuota(ctx context.Context, tx *sql.Tx, workspa
 			return ErrQuotaExceeded
 		}
 		remaining -= size
-		for _, table := range []string{"registry_generic_upload_sessions", "registry_go_module_versions", "registry_go_upload_sessions", "registry_cargo_versions", "registry_cargo_reservations", "registry_npm_versions", "registry_npm_reservations", "registry_pub_versions", "registry_pub_reservations", "registry_oci_blobs", "registry_oci_manifests"} {
-			if limit.repository && (table == "registry_oci_blobs" || table == "registry_oci_manifests" || table == "registry_generic_upload_sessions" || table == "registry_cargo_versions" || table == "registry_cargo_reservations" || table == "registry_npm_versions" || table == "registry_npm_reservations" || table == "registry_pub_versions" || table == "registry_pub_reservations") {
+		for _, table := range []string{"registry_generic_upload_sessions", "registry_go_module_versions", "registry_go_upload_sessions", "registry_cargo_versions", "registry_cargo_reservations", "registry_npm_versions", "registry_npm_reservations", "registry_pub_versions", "registry_pub_reservations", "registry_oci_blobs", "registry_oci_manifests", "registry_oci_reviews"} {
+			if limit.repository && (table == "registry_oci_blobs" || table == "registry_oci_manifests" || table == "registry_oci_reviews" || table == "registry_generic_upload_sessions" || table == "registry_cargo_versions" || table == "registry_cargo_reservations" || table == "registry_npm_versions" || table == "registry_npm_reservations" || table == "registry_pub_versions" || table == "registry_pub_reservations") {
 				continue
 			}
 			expression, condition := "zip_size + LENGTH(mod_bytes)", ""
 			if table == "registry_generic_upload_sessions" {
 				expression, condition = "expected_size", " AND status IN ('receiving', 'uploading', 'uploaded', 'published')"
 			} else if table == "registry_go_upload_sessions" {
-				condition = " AND status IN ('receiving', 'uploading', 'uploaded')"
+				condition = " AND status IN ('receiving', 'uploading', 'uploaded') AND recovery_invalidated = 0"
 			} else if table == "registry_cargo_versions" {
 				expression = "archive_size"
 			} else if table == "registry_cargo_reservations" {
@@ -220,6 +222,8 @@ func (s *Service) checkReservationQuota(ctx context.Context, tx *sql.Tx, workspa
 				expression = "size_bytes"
 			} else if table == "registry_oci_manifests" {
 				expression = "LENGTH(content)"
+			} else if table == "registry_oci_reviews" {
+				expression, condition = "LENGTH(content)", " AND status = 'pending'"
 			} else if table == "registry_npm_reservations" {
 				expression, condition = "tarball_size", " AND status IN ('reserved', 'uploading', 'uploaded') AND NOT EXISTS (SELECT 1 FROM registry_npm_publications p WHERE p.reservation_id = registry_npm_reservations.reservation_id)"
 			}
@@ -228,6 +232,10 @@ func (s *Service) checkReservationQuota(ctx context.Context, tx *sql.Tx, workspa
 			if limit.repository {
 				query += ` AND repository_id = ` + s.bind(2)
 				args = append(args, repositoryID)
+			}
+			if strings.HasSuffix(table, "_reservations") {
+				query += ` AND (status = 'uploaded' OR expires_at_ms > ` + s.bind(len(args)+1) + `)`
+				args = append(args, now)
 			}
 			var used int64
 			if err := tx.QueryRowContext(ctx, query, args...).Scan(&used); err != nil || used < 0 {

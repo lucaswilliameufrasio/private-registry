@@ -109,12 +109,15 @@ func (h *authHTTP) listPersonalReadTokens(response http.ResponseWriter, request 
 	writeJSON(response, http.StatusOK, result)
 }
 
+// revokePersonalReadToken removes the caller's own token. ADR 0021 allows it
+// with any valid human session, including one whose MFA is no longer recent, so
+// a compromised credential can be contained after the reader grant is lost.
 func (h *authHTTP) revokePersonalReadToken(response http.ResponseWriter, request *http.Request) {
 	if !h.requireCanonicalRequest(response, request) {
 		return
 	}
 	_, _, session, ok := h.validateBrowserSessionWithPrincipal(response, request)
-	if !ok || !requireRecentMFA(response, session) {
+	if !ok {
 		return
 	}
 	if err := h.repositories.RevokePersonalReadToken(request.Context(), session.UserID, chi.URLParam(request, "tokenID")); err != nil {

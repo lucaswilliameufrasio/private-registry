@@ -215,6 +215,7 @@ func (s *ReservationService) checkQuota(ctx context.Context, tx *sql.Tx, workspa
 	if err := tx.QueryRowContext(ctx, query, workspace, repository).Scan(&workspaceLimit, &repositoryLimit); err != nil {
 		return errors.New("Cargo quota policy could not be read")
 	}
+	now := time.Now().UTC().UnixMilli()
 	for _, limit := range []struct {
 		value      sql.NullInt64
 		repository bool
@@ -229,7 +230,7 @@ func (s *ReservationService) checkQuota(ctx context.Context, tx *sql.Tx, workspa
 		for _, source := range []struct{ table, expression, condition string }{
 			{"registry_generic_upload_sessions", "expected_size", " AND status IN ('receiving', 'uploading', 'uploaded', 'published')"},
 			{"registry_go_module_versions", "zip_size + LENGTH(mod_bytes)", ""},
-			{"registry_go_upload_sessions", "zip_size + LENGTH(mod_bytes)", " AND status IN ('receiving', 'uploading', 'uploaded')"},
+			{"registry_go_upload_sessions", "zip_size + LENGTH(mod_bytes)", " AND status IN ('receiving', 'uploading', 'uploaded') AND recovery_invalidated = 0"},
 			{"registry_cargo_versions", "archive_size", ""},
 			{"registry_cargo_reservations", "archive_size", " AND status IN ('reserved', 'uploading', 'uploaded') AND NOT EXISTS (SELECT 1 FROM registry_cargo_publications p WHERE p.reservation_id = registry_cargo_reservations.reservation_id)"},
 			{"registry_npm_versions", "tarball_size", ""},
@@ -237,9 +238,10 @@ func (s *ReservationService) checkQuota(ctx context.Context, tx *sql.Tx, workspa
 			{"registry_pub_reservations", "tarball_size", " AND status IN ('reserved', 'uploading', 'uploaded') AND NOT EXISTS (SELECT 1 FROM registry_pub_publications p WHERE p.reservation_id = registry_pub_reservations.reservation_id)"},
 			{"registry_oci_blobs", "size_bytes", ""},
 			{"registry_oci_manifests", "LENGTH(content)", ""},
+			{"registry_oci_reviews", "LENGTH(content)", " AND status = 'pending'"},
 			{"registry_npm_reservations", "tarball_size", " AND status IN ('reserved', 'uploading', 'uploaded') AND NOT EXISTS (SELECT 1 FROM registry_npm_publications p WHERE p.reservation_id = registry_npm_reservations.reservation_id)"},
 		} {
-			if limit.repository && source.table != "registry_cargo_versions" && source.table != "registry_cargo_reservations" {
+			if limit.repository && source.table != "registry_cargo_versions" && source.table != "registry_cargo_reservations" && source.table != "registry_oci_reviews" {
 				continue
 			}
 			query := `SELECT COALESCE(SUM(` + source.expression + `), 0) FROM ` + source.table + ` WHERE workspace_id = ` + s.bind(1) + source.condition
@@ -247,6 +249,10 @@ func (s *ReservationService) checkQuota(ctx context.Context, tx *sql.Tx, workspa
 			if limit.repository {
 				query += ` AND repository_id = ` + s.bind(2)
 				args = append(args, repository)
+			}
+			if strings.HasSuffix(source.table, "_reservations") {
+				query += ` AND (status = 'uploaded' OR expires_at_ms > ` + s.bind(len(args)+1) + `)`
+				args = append(args, now)
 			}
 			var used int64
 			if err := tx.QueryRowContext(ctx, query, args...).Scan(&used); err != nil || used < 0 {

@@ -8,10 +8,13 @@ build-arm64:
 
 # Runs the suites with an arm64 build under QEMU user emulation
 # (qemu-aarch64). Without binfmt_misc registration, tests that re-execute
-# their own binary or build and run a helper cannot run and are reported.
+# their own binary or build and run a helper cannot run and are reported;
+# the integration suite still runs and the target fails if either suite failed.
 verify-arm64: build-arm64 setup-floci setup-postgres setup-oci setup-mailpit
-	GOARCH=arm64 CGO_ENABLED=0 go test -exec qemu-aarch64 -count=1 ./...
-	GOARCH=arm64 CGO_ENABLED=0 go test -exec qemu-aarch64 -p=1 -timeout=60m -tags=integration -count=1 ./...
+	@status=0; \
+	GOARCH=arm64 CGO_ENABLED=0 go test -exec qemu-aarch64 -count=1 ./... || status=1; \
+	GOARCH=arm64 CGO_ENABLED=0 go test -exec qemu-aarch64 -p=1 -timeout=60m -tags=integration -count=1 ./... || status=1; \
+	exit $$status
 
 format:
 	gofmt -w cmd internal

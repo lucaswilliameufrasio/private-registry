@@ -124,6 +124,28 @@ func TestPersonalTokenFailuresAreBoundedAndSeparateFromPassword(t *testing.T) {
 	}
 }
 
+func TestInvitationFailuresAreBoundedSeparatelyFromPersonalTokens(t *testing.T) {
+	fixture := newSQLiteFixture(t)
+	ctx := context.Background()
+	for range invitationSourceLimit {
+		if _, err := fixture.limiter.BeginInvitation(ctx, "192.0.2.44"); err != nil {
+			t.Fatal("invitation attempt rejected early:", err)
+		}
+	}
+	if _, err := fixture.limiter.BeginInvitation(ctx, "192.0.2.44"); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("repeated bad invitations were not rate limited: %v", err)
+	}
+	if _, err := fixture.limiter.BeginPersonalToken(ctx, "192.0.2.44"); err != nil {
+		t.Fatalf("invitation failures blocked the personal-token bucket: %v", err)
+	}
+	if err := fixture.limiter.CompleteInvitation(ctx, "192.0.2.44"); err != nil {
+		t.Fatal("reset after a successful invitation:", err)
+	}
+	if _, err := fixture.limiter.BeginInvitation(ctx, "192.0.2.44"); err != nil {
+		t.Fatalf("invitation source did not recover after success: %v", err)
+	}
+}
+
 func TestSourceLimitIsSharedAcrossAccountsAndMFA(t *testing.T) {
 	fixture := newSQLiteFixture(t)
 	ctx := context.Background()

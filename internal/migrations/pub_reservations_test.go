@@ -94,7 +94,14 @@ func exercisePubReservationMigration(t *testing.T, ctx context.Context, db *sql.
 	if err := db.QueryRowContext(ctx, query).Scan(&count); err != nil || count != 0 {
 		t.Fatalf("failed Pub reservation migration left table: count=%d err=%v", count, err)
 	}
-	if _, err := Migrate(ctx, db, cfg); err == nil || !strings.Contains(err.Error(), "checksum") {
-		t.Fatalf("changed Pub reservation migration source was not rejected: %v", err)
+	upgraded, err := Migrate(ctx, db, cfg)
+	if err != nil {
+		t.Fatalf("repaired pending migration was not accepted: %v", err)
+	}
+	if upgraded.CurrentVersion != 47 {
+		t.Fatalf("repaired pending migration left schema at %d", upgraded.CurrentVersion)
+	}
+	if err := VerifyCurrent(ctx, db, cfg.DatabaseDriver, upgraded.InstallationID); err != nil {
+		t.Fatalf("verify schema after a repaired pending migration: %v", err)
 	}
 }

@@ -128,9 +128,7 @@ func (s *Service) DecideReview(ctx context.Context, actor, workspace, repository
 		if submitter == user {
 			return ErrSelfReview
 		}
-		status, action := "rejected", "oci_review.rejected"
 		if approve {
-			status, action = "approved", "oci_review.approved"
 			var publisher bool
 			if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM registry_repository_grants g JOIN registry_users u ON u.user_id = g.user_id WHERE g.user_id = `+s.bind(1)+` AND g.workspace_id = `+s.bind(2)+` AND g.repository_id = `+s.bind(3)+` AND g.role = 'publisher' AND g.revoked_at IS NULL AND u.status = 'active')`, submitter, workspace, repository).Scan(&publisher); err != nil {
 				return ErrUnavailable
@@ -152,18 +150,29 @@ func (s *Service) DecideReview(ctx context.Context, actor, workspace, repository
 			if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM registry_oci_manifests WHERE repository_id = `+s.bind(1)+` AND digest = `+s.bind(2)+`)`, repository, digest).Scan(&known); err != nil {
 				return ErrUnavailable
 			}
+			// Claim the review before publishing: the document stops counting
+			// as pending quota, so approval does not charge it twice, and the
+			// transaction rolls the claim back if publishing fails.
+			result, err := tx.ExecContext(ctx, `UPDATE registry_oci_reviews SET status = 'approved', decided_by = `+s.bind(1)+`, decided_at_ms = `+s.bind(2)+` WHERE review_id = `+s.bind(3)+` AND status = 'pending'`, user, time.Now().UTC().UnixMilli(), reviewID)
+			if err != nil {
+				return ErrUnavailable
+			}
+			if changed, err := result.RowsAffected(); err != nil || changed != 1 {
+				return ErrReviewUnknown
+			}
 			if err := s.commitManifest(ctx, tx, submitter, workspace, repository, image, tag, digest, mediaType, body, blobs, children, known); err != nil {
 				return err
 			}
+			return repositories.RecordAudit(ctx, tx, s.driver, user, "oci_review.approved", "oci_review", reviewID)
 		}
-		result, err := tx.ExecContext(ctx, `UPDATE registry_oci_reviews SET status = `+s.bind(1)+`, decided_by = `+s.bind(2)+`, decided_at_ms = `+s.bind(3)+` WHERE review_id = `+s.bind(4)+` AND status = 'pending'`, status, user, time.Now().UTC().UnixMilli(), reviewID)
+		result, err := tx.ExecContext(ctx, `UPDATE registry_oci_reviews SET status = 'rejected', decided_by = `+s.bind(1)+`, decided_at_ms = `+s.bind(2)+` WHERE review_id = `+s.bind(3)+` AND status = 'pending'`, user, time.Now().UTC().UnixMilli(), reviewID)
 		if err != nil {
 			return ErrUnavailable
 		}
 		if changed, err := result.RowsAffected(); err != nil || changed != 1 {
 			return ErrReviewUnknown
 		}
-		return repositories.RecordAudit(ctx, tx, s.driver, user, action, "oci_review", reviewID)
+		return repositories.RecordAudit(ctx, tx, s.driver, user, "oci_review.rejected", "oci_review", reviewID)
 	})
 }
 

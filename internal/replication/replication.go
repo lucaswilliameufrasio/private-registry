@@ -35,6 +35,7 @@ import (
 const (
 	generationsSegment  = "generations"
 	generationLayout    = "20060102T150405.000000000Z"
+	completionObject    = "_meta/repository.json"
 	maxCaptureFailures  = 3
 	finalFlushTimeout   = 30 * time.Second
 	captureLockPatience = 15 * time.Second
@@ -64,6 +65,7 @@ type Status struct {
 	Generation       string
 	TXID             uint64
 	LastSyncedAt     time.Time
+	LastIdleAt       time.Time
 	ConsecutiveFails int
 	LastError        string
 	// LastCycleAt is when the last cycle ended, successful or not.
@@ -97,7 +99,14 @@ func (s Status) Evaluate(now time.Time) (Health, time.Duration) {
 	}
 	reference := s.LastCurrentAt()
 	if reference.IsZero() {
-		return HealthPending, now.Sub(s.StartedAt)
+		// A bucket that was never updated is pending only while the first
+		// capture is plausibly still running. Past the same three-interval
+		// threshold used after a sync, it is lagging.
+		lag := now.Sub(s.StartedAt)
+		if s.Interval > 0 && lag > 3*s.Interval {
+			return HealthLagging, lag
+		}
+		return HealthPending, lag
 	}
 	lag := now.Sub(reference)
 	if s.Interval > 0 && lag > 3*s.Interval {
@@ -107,9 +116,15 @@ func (s Status) Evaluate(now time.Time) (Health, time.Duration) {
 }
 
 // LastCurrentAt is the last time the bucket held every committed change.
+// LastSyncedAt is the instant of the capture that was uploaded, not the end of
+// the upload, so a transaction committed while a slow upload ran still counts
+// as lag. Only a cycle that observed no change since the last capture may move
+// the reference to its own end. A later failure does not make an earlier
+// confirmed instant older: the newest of the two remains the last moment the
+// bucket was known to be current.
 func (s Status) LastCurrentAt() time.Time {
-	if s.ConsecutiveFails == 0 && !s.LastSyncedAt.IsZero() && s.LastCycleAt.After(s.LastSyncedAt) {
-		return s.LastCycleAt
+	if s.LastIdleAt.After(s.LastSyncedAt) {
+		return s.LastIdleAt
 	}
 	return s.LastSyncedAt
 }
@@ -124,6 +139,7 @@ type Replicator struct {
 	generation string
 	captures   int
 	pending    bool
+	capturedAt time.Time
 	observed   fileState
 	pruned     bool
 }
@@ -161,17 +177,19 @@ func (r *Replicator) Status() Status {
 }
 
 // Run replicates until ctx is cancelled, then makes one last bounded attempt
-// so that a graceful shutdown ships the final transactions.
-func (r *Replicator) Run(ctx context.Context) {
+// so that a graceful shutdown ships the final transactions. The error of that
+// final attempt is returned so the caller can fail the shutdown instead of
+// exiting successfully with unreplicated writes.
+func (r *Replicator) Run(ctx context.Context) error {
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			flushCtx, cancel := context.WithTimeout(context.Background(), finalFlushTimeout)
-			r.cycle(flushCtx, true)
+			err := r.cycle(flushCtx, true)
 			cancel()
-			return
+			return err
 		case <-timer.C:
 			r.cycle(ctx, false)
 			timer.Reset(r.options.Interval)
@@ -238,26 +256,50 @@ func (r *Replicator) replicateOnce(ctx context.Context, final bool) error {
 		r.options.Logger.Debug("SQLite changes captured", "generation", r.generation, "txid", result.TXID, "transactions", result.Transactions)
 	}
 	if !r.pending {
-		return nil
+		// No change since the last capture: the uploaded state is still the
+		// newest committed one, so this observation is a valid currency point.
+		r.mu.Lock()
+		r.status.LastIdleAt = time.Now().UTC()
+		r.mu.Unlock()
+		// A prune that failed after the upload is retried even when no new
+		// changes arrive; otherwise old generations stay unbounded until the
+		// next write.
+		return r.pruneIfNeeded(ctx)
 	}
 	synced, err := replicator.SyncToS3(ctx, r.directory(), r.options.Store, r.remotePrefix(r.generation), r.options.RemoteID)
 	if err != nil {
 		return fmt.Errorf("upload SQLite replication chain: %w", err)
 	}
 	r.pending = false
+	syncedAt := r.capturedAt
+	if syncedAt.IsZero() {
+		syncedAt = time.Now().UTC()
+	}
 	r.mu.Lock()
 	r.status.Generation = r.generation
 	r.status.TXID = synced.TXID
-	r.status.LastSyncedAt = time.Now().UTC()
+	r.status.LastSyncedAt = syncedAt
 	r.mu.Unlock()
 	if !r.pruned {
 		// Only now is the current generation a complete restore point, so
 		// only now may older ones leave the bucket.
-		if err := r.prune(ctx); err != nil {
-			return fmt.Errorf("prune old SQLite replication generations: %w", err)
+		if err := r.pruneIfNeeded(ctx); err != nil {
+			return err
 		}
-		r.pruned = true
 	}
+	return nil
+}
+
+// pruneIfNeeded deletes superseded generations once per generation. A failure
+// leaves pruned false so an idle cycle retries it.
+func (r *Replicator) pruneIfNeeded(ctx context.Context) error {
+	if r.pruned {
+		return nil
+	}
+	if err := r.prune(ctx); err != nil {
+		return fmt.Errorf("prune old SQLite replication generations: %w", err)
+	}
+	r.pruned = true
 	return nil
 }
 
@@ -282,8 +324,16 @@ func (r *Replicator) capture(ctx context.Context) (replicator.CaptureResult, err
 	deadline := time.Now().Add(captureLockPatience)
 	pause := time.Millisecond
 	for {
+		// The snapshot instant is recorded before the capture runs. A commit
+		// that lands after this instant may or may not be inside the snapshot,
+		// so it must not be treated as already replicated.
+		attemptStartedAt := time.Now().UTC()
 		result, err := replicator.CaptureOnce(ctx, r.options.DatabasePath, r.directory(), sqliteLeaseGate)
-		if err == nil || !sqliteBusy(err) || time.Now().After(deadline) {
+		if err == nil {
+			r.capturedAt = attemptStartedAt
+			return result, nil
+		}
+		if !sqliteBusy(err) || time.Now().After(deadline) {
 			return result, err
 		}
 		select {
@@ -329,6 +379,7 @@ func (r *Replicator) startGeneration(ctx context.Context) error {
 		return fmt.Errorf("snapshot SQLite database: %w", err)
 	}
 	r.generation, r.captures, r.pending, r.pruned = name, 0, true, false
+	r.capturedAt = time.Now().UTC()
 	r.options.Logger.Info("SQLite replication generation started", "generation", name)
 	return nil
 }
@@ -418,8 +469,22 @@ func listGenerations(ctx context.Context, store *storages3.Store, prefix string)
 	return names, keys, nil
 }
 
-// prune keeps the newest RetainGenerations generations, always including the
-// one that was just uploaded, and deletes the objects of the rest.
+// generationComplete reports whether the generation contains the repository
+// manifest that SyncToS3 uploads after every LTX object. A generation that
+// stopped before that upload is a partial snapshot and must not consume the
+// retention budget or replace a recoverable generation.
+func generationComplete(keys []string) bool {
+	for _, key := range keys {
+		if strings.HasSuffix(key, "/"+completionObject) {
+			return true
+		}
+	}
+	return false
+}
+
+// prune keeps the newest RetainGenerations complete generations, always
+// including the one that was just uploaded, and deletes the objects of the
+// rest, including partial generations that never finished.
 func (r *Replicator) prune(ctx context.Context) error {
 	names, keys, err := listGenerations(ctx, r.options.Store, r.options.Prefix)
 	if err != nil {
@@ -430,7 +495,7 @@ func (r *Replicator) prune(ctx context.Context) error {
 	for index := len(names) - 1; index >= 0 && len(keep) < r.options.RetainGenerations; index-- {
 		// A generation newer than the current one cannot be ours; it is left
 		// alone and does not use up the retention budget.
-		if names[index] <= r.generation {
+		if names[index] <= r.generation && generationComplete(keys[names[index]]) {
 			keep[names[index]] = struct{}{}
 		}
 	}

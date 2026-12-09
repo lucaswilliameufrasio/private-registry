@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/fxamacker/cbor/v2"
@@ -160,11 +161,16 @@ func TestPasskeysRegisterAndSignInWithoutPassword(t *testing.T) {
 	if finish.Code != http.StatusCreated {
 		t.Fatalf("registration finish: %d %s", finish.Code, finish.Body.String())
 	}
-	// A registration for another origin is refused.
-	other := newSoftwareAuthenticator(t)
-	start = send(session, "/api/v1/auth/passkeys/registration/start", []byte(`{"name":"phishing"}`))
-	if response := send(withCeremony(session, start), "/api/v1/auth/passkeys/registration/finish", other.register(start.Body.Bytes(), "https://evil.example")); response.Code != http.StatusUnauthorized {
-		t.Fatalf("registration from another origin: %d", response.Code)
+	// The account is now passkey-only. A password alone must not open a
+	// session or an MFA enrollment; the API names the required method.
+	passwordOnly := authHTTPRequest(fixture.handler, http.MethodPost, "/api/v1/auth/login", `{"login_name":"passkey.member","password":"synthetic-http-member-password"}`, authTestOrigin, "registry.example")
+	if passwordOnly.Code != http.StatusUnauthorized || !strings.Contains(passwordOnly.Body.String(), `"PASSKEY_REQUIRED"`) || !strings.Contains(passwordOnly.Body.String(), "use sua passkey para entrar") {
+		t.Fatalf("password login for a passkey-only account: %d %s", passwordOnly.Code, passwordOnly.Body.String())
+	}
+	// Once the account has a passkey, a standard session cannot add another
+	// factor; the person must prove the existing one first.
+	if response := send(session, "/api/v1/auth/passkeys/registration/start", []byte(`{"name":"phishing"}`)); response.Code != http.StatusForbidden {
+		t.Fatalf("standard session added a second passkey: %d %s", response.Code, response.Body.String())
 	}
 
 	signIn := func(flags byte, origin string) *httptest.ResponseRecorder {
@@ -181,6 +187,13 @@ func TestPasskeysRegisterAndSignInWithoutPassword(t *testing.T) {
 	passkeySession := assertSessionCookies(t, signedIn)
 	if response := authHTTPRequestWithCookies(fixture.handler, http.MethodGet, "/api/v1/auth/passkeys", "", "", "registry.example", passkeySession, ""); response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"laptop"`) || strings.Contains(response.Body.String(), "phishing") {
 		t.Fatalf("passkey list: %d %s", response.Code, response.Body.String())
+	}
+	// The MFA session may start another registration, but one for another
+	// origin is still refused.
+	other := newSoftwareAuthenticator(t)
+	start = send(passkeySession, "/api/v1/auth/passkeys/registration/start", []byte(`{"name":"phishing"}`))
+	if response := send(withCeremony(passkeySession, start), "/api/v1/auth/passkeys/registration/finish", other.register(start.Body.Bytes(), "https://evil.example")); response.Code != http.StatusUnauthorized {
+		t.Fatalf("registration from another origin: %d", response.Code)
 	}
 	var level string
 	if err := fixture.db.QueryRow(`SELECT level FROM registry_auth_sessions WHERE user_id = ? ORDER BY created_at DESC LIMIT 1`, member).Scan(&level); err != nil || level != "mfa" {
@@ -229,5 +242,88 @@ func TestPasskeysRegisterAndSignInWithoutPassword(t *testing.T) {
 	}
 	if response := signIn(0x05, authTestOrigin); response.Code != http.StatusUnauthorized {
 		t.Fatalf("deleted passkey signed in: %d", response.Code)
+	}
+}
+
+// Two standard sessions that pass the pre-check together must not both persist
+// a first passkey; the service rechecks the factor state inside the write
+// transaction and one of them loses.
+func TestConcurrentFirstPasskeyRegistrationPersistsOne(t *testing.T) {
+	fixture := newAuthHTTPFixture(t)
+	member := seedHTTPUser(t, fixture, "passkey.concurrent")
+	login := func() map[string]*http.Cookie {
+		response := authHTTPRequest(fixture.handler, http.MethodPost, "/api/v1/auth/login", `{"login_name":"passkey.concurrent","password":"synthetic-http-member-password"}`, authTestOrigin, "registry.example")
+		return assertSessionCookies(t, response)
+	}
+	sessionA, sessionB := login(), login()
+	send := func(cookies map[string]*http.Cookie, path string, body []byte) *httptest.ResponseRecorder {
+		csrf := ""
+		if cookies[csrfCookieName] != nil {
+			csrf = cookies[csrfCookieName].Value
+		}
+		return authHTTPRequestWithCookies(fixture.handler, http.MethodPost, path, string(body), authTestOrigin, "registry.example", cookies, csrf)
+	}
+	withCeremony := func(cookies map[string]*http.Cookie, response *httptest.ResponseRecorder) map[string]*http.Cookie {
+		merged := map[string]*http.Cookie{}
+		for name, cookie := range cookies {
+			merged[name] = cookie
+		}
+		for _, cookie := range response.Result().Cookies() {
+			if cookie.Name == passkeyCookieName {
+				merged[cookie.Name] = cookie
+			}
+		}
+		return merged
+	}
+	const startPath = "/api/v1/auth/passkeys/registration/start"
+	const finishPath = "/api/v1/auth/passkeys/registration/finish"
+	authenticatorA, authenticatorB := newSoftwareAuthenticator(t), newSoftwareAuthenticator(t)
+	startA := send(sessionA, startPath, []byte(`{"name":"laptop-a"}`))
+	startB := send(sessionB, startPath, []byte(`{"name":"laptop-b"}`))
+	if startA.Code != http.StatusOK || startB.Code != http.StatusOK {
+		t.Fatalf("registration start: %d %s / %d %s", startA.Code, startA.Body.String(), startB.Code, startB.Body.String())
+	}
+	finishA := authenticatorA.register(startA.Body.Bytes(), authTestOrigin)
+	finishB := authenticatorB.register(startB.Body.Bytes(), authTestOrigin)
+
+	type result struct {
+		code int
+		body string
+	}
+	results := make(chan result, 2)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		response := send(withCeremony(sessionA, startA), finishPath, finishA)
+		results <- result{code: response.Code, body: response.Body.String()}
+	}()
+	go func() {
+		defer wg.Done()
+		response := send(withCeremony(sessionB, startB), finishPath, finishB)
+		results <- result{code: response.Code, body: response.Body.String()}
+	}()
+	wg.Wait()
+	close(results)
+	created, refused := 0, 0
+	for item := range results {
+		switch item.code {
+		case http.StatusCreated:
+			created++
+		case http.StatusForbidden:
+			refused++
+		default:
+			t.Fatalf("concurrent registration: %d %s", item.code, item.body)
+		}
+	}
+	if created != 1 || refused != 1 {
+		t.Fatalf("concurrent first passkey: created=%d refused=%d", created, refused)
+	}
+	var count int
+	if err := fixture.db.QueryRow(`SELECT COUNT(*) FROM registry_webauthn_credentials WHERE user_id = ?`, member).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("concurrent first passkey persisted %d credential(s)", count)
 	}
 }

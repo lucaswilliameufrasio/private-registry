@@ -13,6 +13,39 @@ import (
 	"private-registry/internal/config"
 )
 
+func TestSQLiteReplaceCannotBypassDeleteTriggers(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "registry-data")
+	cfg := config.Config{
+		DataDir:              dataDir,
+		DatabaseDriver:       config.SQLite,
+		DatabaseDSN:          filepath.Join(dataDir, "registry.sqlite"),
+		DatabaseMaxOpenConns: 2,
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	t.Cleanup(cancel)
+	db, err := Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close test SQLite database: %v", err)
+		}
+	})
+	for _, statement := range []string{
+		"CREATE TABLE probe (id TEXT PRIMARY KEY, value TEXT NOT NULL)",
+		"CREATE TRIGGER probe_immutable BEFORE DELETE ON probe BEGIN SELECT RAISE(ABORT, 'probe is immutable'); END",
+		"INSERT INTO probe (id, value) VALUES ('a', 'first')",
+	} {
+		if _, err := db.ExecContext(ctx, statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.ExecContext(ctx, "INSERT OR REPLACE INTO probe (id, value) VALUES ('a', 'second')"); err == nil {
+		t.Fatal("INSERT OR REPLACE bypassed the delete trigger")
+	}
+}
+
 func TestOpenSQLiteUsesDurablePrivateDatabaseAndRequiredPragmas(t *testing.T) {
 	dataDir := filepath.Join(t.TempDir(), "registry-data")
 	dsn := filepath.Join(dataDir, "registry.sqlite")
@@ -37,6 +70,7 @@ func TestOpenSQLiteUsesDurablePrivateDatabaseAndRequiredPragmas(t *testing.T) {
 		{name: "journal mode", query: "PRAGMA journal_mode", want: "wal"},
 		{name: "foreign keys", query: "PRAGMA foreign_keys", want: "1"},
 		{name: "synchronous", query: "PRAGMA synchronous", want: "2"},
+		{name: "recursive triggers", query: "PRAGMA recursive_triggers", want: "1"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var got string

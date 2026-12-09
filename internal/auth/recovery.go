@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"private-registry/internal/bootstrap"
+	"private-registry/internal/config"
 	"private-registry/internal/database"
 	"private-registry/internal/email"
 	"private-registry/internal/loginname"
@@ -118,6 +119,11 @@ func (s *Service) issueRecovery(ctx context.Context, actorUserID, targetUserID s
 		if byEmail && (!verified || !address.Valid) {
 			return ErrNoVerifiedEmail
 		}
+		// Serialize issuance per account so two concurrent requests cannot both
+		// revoke nothing and leave two usable links.
+		if err := s.lockUserAccount(ctx, tx, target.String()); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE registry_password_resets SET revoked_at_ms = `+bind(s.driver, 1)+` WHERE user_id = `+bind(s.driver, 2)+` AND used_at_ms IS NULL AND revoked_at_ms IS NULL`, now.UnixMilli(), target.String()); err != nil {
 			return ErrUnavailable
 		}
@@ -203,6 +209,12 @@ func (s *Service) CompleteRecovery(ctx context.Context, token string, newPasswor
 			}
 			return ErrRecoveryTarget
 		}
+		// Sign-in locks this user row before issuing a session. Taking the same
+		// lock here serializes recovery with an in-flight login so a session
+		// cannot be created from credentials that were just replaced.
+		if err := s.lockCredentialAccount(ctx, tx, userID); err != nil {
+			return err
+		}
 		result, err := tx.ExecContext(ctx, `UPDATE registry_password_resets SET used_at_ms = `+bind(s.driver, 1)+` WHERE reset_id = `+bind(s.driver, 2)+` AND used_at_ms IS NULL AND revoked_at_ms IS NULL`, now.UnixMilli(), idText)
 		if err != nil {
 			return ErrUnavailable
@@ -253,6 +265,9 @@ func (s *Service) RecoverAdministrator(ctx context.Context, loginName string, ne
 		} else if err != nil {
 			return ErrUnavailable
 		}
+		if err := s.lockCredentialAccount(ctx, tx, userID); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE registry_password_resets SET revoked_at_ms = `+bind(s.driver, 1)+` WHERE user_id = `+bind(s.driver, 2)+` AND used_at_ms IS NULL AND revoked_at_ms IS NULL`, time.Now().UTC().UnixMilli(), userID); err != nil {
 			return ErrUnavailable
 		}
@@ -265,6 +280,27 @@ func (s *Service) RecoverAdministrator(ctx context.Context, loginName string, ne
 		}
 		return s.recordRecoveryAudit(ctx, tx, "", operator, "instance_admin.recovered", userID)
 	})
+}
+
+// lockCredentialAccount takes the same account-row lock that session creation
+// uses. PostgreSQL needs an explicit row lock; SQLite already holds the write
+// lock for this transaction through ReserveWrite.
+func (s *Service) lockCredentialAccount(ctx context.Context, tx *sql.Tx, userID string) error {
+	if s.driver == config.Postgres {
+		var locked string
+		if err := tx.QueryRowContext(ctx, `SELECT user_id FROM registry_users WHERE user_id = $1 AND status = 'active' FOR UPDATE`, userID).Scan(&locked); err != nil {
+			return ErrUnavailable
+		}
+		return nil
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE registry_users SET updated_at = updated_at WHERE user_id = ? AND status = 'active'`, userID)
+	if err != nil {
+		return ErrUnavailable
+	}
+	if changed, err := result.RowsAffected(); err != nil || changed != 1 {
+		return ErrUnavailable
+	}
+	return nil
 }
 
 func (s *Service) applyRecovery(ctx context.Context, tx *sql.Tx, userID, hash string, resetMFA bool, now time.Time) error {

@@ -66,7 +66,7 @@ export REGISTRY_S3_DNS_SERVER=1.1.1.1:53                       # obrigatório pa
 - Os arquivos de credencial precisam ser do usuário do processo, modo `0600`/`0400`, sem symlink. Nada é lido de variáveis `AWS_*`.
 - A saída só alcança o endpoint configurado, nos CIDRs configurados. Você precisa informar as redes do provedor; sem elas o servidor não sobe.
 - Todos os formatos passam a guardar os bytes no bucket. **Continuam em disco local:** o banco SQLite, `<data>/s3-staging` (cada leitura e escrita baixa/gera o objeto inteiro ali para verificar o SHA-256) e os stagings de upload dos formatos. Reserve disco para isso: o teto do staging S3 é `(2 × 1 GiB + 1) × REGISTRY_S3_MAX_CONCURRENT` (default 8).
-- Para migrar uma instância que já tem dados em filesystem: pare o `serve`, configure as variáveis acima e rode `registry migrate-objects` (verificado, repetível, não apaga a cópia local). Depois suba o `serve` e, quando estiver satisfeito, remova `<data>/object-store`. Ver [ADR 0047](adr/0047-offline-object-maintenance.md).
+- Para migrar uma instância que já tem dados em filesystem: pare **todas** as instâncias do `serve` que compartilham o banco ou o bucket, configure as variáveis acima e rode `registry migrate-objects` (verificado, repetível, não apaga a cópia local). Depois suba o `serve` e, quando estiver satisfeito, remova `<data>/object-store`. O lock de instância é local ao diretório de dados e não coordena com outras instâncias; ver [ADR 0047](adr/0047-offline-object-maintenance.md).
 - Antes de confiar num provedor, valide nele: escrita condicional `If-None-Match: *` em `PutObject` (nenhum provedor foi verificado aqui; um que ignore a condição enfraquece a imutabilidade para quem tem escrita no bucket), objetos próximos de 1 GiB dentro do limite de 2 minutos por requisição, e comportamento sob falha.
 
 ### Login via Muira (opcional)
@@ -120,7 +120,7 @@ Cada pessoa confirma o próprio e-mail em **Conta** na interface (ou `PUT /api/v
 
 ### Liberando espaço
 
-A coleta OCI e as expirações só removem referências. Para apagar de fato os objetos que nada referencia, numa janela de manutenção com o `serve` parado: `registry collect-objects` (só relata) e depois `registry collect-objects --apply`. Objetos com menos de 24 h e qualquer objeto ainda referenciado são mantidos.
+A coleta OCI e as expirações só removem referências. Para apagar de fato os objetos que nada referencia, numa janela de manutenção com **todas** as instâncias do `serve` paradas (o lock de instância é local ao diretório de dados e não coordena com outras instâncias que compartilhem o banco ou o bucket): `registry collect-objects` (só relata) e depois `registry collect-objects --apply`. Objetos com menos de 24 h e qualquer objeto ainda referenciado são mantidos.
 
 ### Backups
 
@@ -167,6 +167,8 @@ Perde-se o que foi escrito depois do último envio, e o que foi revogado depois 
 ### Passkeys
 
 Com uma sessão (e MFA recente, se a conta já tiver segundo fator), `POST /api/v1/auth/passkeys/registration/start` com `{"name":"..."}` devolve as opções para `navigator.credentials.create`; o resultado vai para `.../registration/finish`. Para entrar sem senha: `.../login/start` e `.../login/finish` com o resultado de `navigator.credentials.get`. A verificação do usuário (PIN/biometria) é obrigatória e a sessão já sai com MFA. Detalhes no [ADR 0051](adr/0051-passkeys.md).
+
+As opções chegam em JSON, não no formato binário que a API WebAuthn exige: `challenge`, `user.id` e os `id` de `allowCredentials`/`excludeCredentials` são base64url e precisam virar `ArrayBuffer` antes da chamada (`PublicKeyCredential.parseCreationOptionsFromJSON`/`parseRequestOptionsFromJSON` fazem isso onde existirem; a interface web decodifica os campos à mão). A resposta do navegador também precisa ser serializada em JSON com `id`, `rawId`, `type` e os campos de `response` em base64url antes do `finish`, como faz `credentialJSON` em `internal/webui/static/app.js`.
 
 ### Quando alguém perde o acesso
 

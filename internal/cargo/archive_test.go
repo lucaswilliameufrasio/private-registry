@@ -69,6 +69,14 @@ func TestInspectArchive(t *testing.T) {
 	if err := compressor.Close(); err != nil {
 		t.Fatal(err)
 	}
+	var missingEnd bytes.Buffer
+	endWriter := gzip.NewWriter(&missingEnd)
+	if _, err := endWriter.Write(uncompressed[:len(uncompressed)-1024]); err != nil {
+		t.Fatal(err)
+	}
+	if err := endWriter.Close(); err != nil {
+		t.Fatal(err)
+	}
 	limits := ArchiveLimits{MaxCompressedBytes: 1 << 20, MaxUncompressedBytes: 1 << 20, MaxFiles: 10, MaxManifestBytes: 1024}
 	result, err := InspectArchive(ctx, bytes.NewReader(valid), "synthetic", "1.0.0", limits)
 	if err != nil || string(result.Manifest) != manifest || result.Files != 2 {
@@ -84,6 +92,7 @@ func TestInspectArchive(t *testing.T) {
 		{"trailing bytes", append(bytes.Clone(valid), 1), limits},
 		{"concatenated gzip member", append(bytes.Clone(valid), valid...), limits},
 		{"data after tar", trailingTar.Bytes(), limits},
+		{"missing tar end marker", missingEnd.Bytes(), limits},
 		{"duplicate paths", testArchive(t, append(entries, entries[0])), limits},
 		{"case collision", testArchive(t, append(entries, archiveEntry{"synthetic-1.0.0/SRC/LIB.RS", tar.TypeReg, "x"})), limits},
 		{"file before child", testArchive(t, append(entries, archiveEntry{"synthetic-1.0.0/other", tar.TypeReg, "x"}, archiveEntry{"synthetic-1.0.0/other/child", tar.TypeReg, "x"})), limits},

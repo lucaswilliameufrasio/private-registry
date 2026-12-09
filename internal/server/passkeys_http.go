@@ -30,6 +30,8 @@ func (h *authHTTP) registerPasskeyRoutes(router chi.Router) {
 
 func writePasskeyError(response http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, auth.ErrPasskeyFactorExists):
+		writeAPIError(response, http.StatusForbidden, "mfa_required")
 	case errors.Is(err, auth.ErrPasskeyRejected):
 		writeAPIError(response, http.StatusUnauthorized, "authentication_failed")
 	case errors.Is(err, auth.ErrPasskeyLimit):
@@ -63,6 +65,18 @@ func (h *authHTTP) passkeySession(response http.ResponseWriter, request *http.Re
 		return sessions.Session{}, false
 	}
 	if session.Level == sessions.LevelStandard {
+		// A standard session may add the first second factor only. If the
+		// account already has TOTP or a passkey, this session did not prove it,
+		// so another factor must not be added from here.
+		hasFactor, err := h.service.HasSecondFactor(request.Context(), session.UserID)
+		if err != nil {
+			writeServiceError(response, err)
+			return sessions.Session{}, false
+		}
+		if hasFactor {
+			writeAPIError(response, http.StatusForbidden, "mfa_required")
+			return sessions.Session{}, false
+		}
 		return session, true
 	}
 	if !requireRecentMFA(response, session) {
@@ -109,7 +123,7 @@ func (h *authHTTP) finishPasskeyRegistration(response http.ResponseWriter, reque
 		return
 	}
 	request.Body = http.MaxBytesReader(response, request.Body, 64<<10)
-	passkey, err := h.service.FinishPasskeyRegistration(request.Context(), session.UserID, sealed, request)
+	passkey, err := h.service.FinishPasskeyRegistration(request.Context(), session.UserID, sealed, request, session.Level == sessions.LevelStandard)
 	if err != nil {
 		writePasskeyError(response, err)
 		return

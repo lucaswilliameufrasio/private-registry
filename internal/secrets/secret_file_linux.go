@@ -9,7 +9,10 @@ import (
 )
 
 func readPrivateFile(path string, limit int64) ([]byte, error) {
-	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
+	// O_NONBLOCK makes opening a FIFO without a writer fail immediately instead
+	// of blocking. For a regular file it changes nothing; the fstat check below
+	// still rejects every non-regular descriptor before anything is read.
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, ErrInvalidSecretFile
 	}

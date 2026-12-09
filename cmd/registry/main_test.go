@@ -16,6 +16,7 @@ import (
 	"private-registry/internal/database"
 	"private-registry/internal/migrations"
 	"private-registry/internal/secrets"
+	"private-registry/internal/storage"
 )
 
 func TestRunMigrateBootstrapsLocalSQLiteInstallation(t *testing.T) {
@@ -184,5 +185,43 @@ func TestRunInitMasterKeyCreatesPrivateKeyWithoutDatabase(t *testing.T) {
 
 	if err := run(context.Background(), []string{"init-master-key"}, logger); !errors.Is(err, secrets.ErrMasterKeyAlreadyExists) {
 		t.Fatalf("expected existing key to be preserved, got %v", err)
+	}
+}
+
+func TestRequireObjectStoreDirectoryFollowsSymlinks(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "real-object-store")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "object-store")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := requireObjectStoreDirectory(link); err != nil {
+		t.Fatalf("symlinked object store rejected: %v", err)
+	}
+	// migrate-objects opens the store it just validated; a link must survive
+	// that step too, not only the directory check.
+	store, err := storage.NewFileSystem(link)
+	if err != nil {
+		t.Fatalf("symlinked object store could not be opened: %v", err)
+	}
+	walker, ok := any(store).(storage.Walker)
+	if !ok {
+		t.Fatal("symlinked object store cannot be listed")
+	}
+	if err := walker.Walk(context.Background(), func(storage.ListedObject) error { return nil }); err != nil {
+		t.Fatalf("symlinked object store could not be listed: %v", err)
+	}
+	file := filepath.Join(root, "not-a-directory")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := requireObjectStoreDirectory(file); err == nil {
+		t.Fatal("regular file accepted as the object store")
+	}
+	if err := requireObjectStoreDirectory(filepath.Join(root, "missing")); err == nil {
+		t.Fatal("missing object store accepted")
 	}
 }

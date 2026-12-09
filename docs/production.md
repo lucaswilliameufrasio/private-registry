@@ -45,7 +45,7 @@ O acompanhamento está em [roadmap.md](roadmap.md).
 2. **Proxy TLS.** Termine o TLS num proxy reverso e informe o IP dele em `REGISTRY_TRUSTED_PROXIES`. Use uma origem separada para downloads em `REGISTRY_ASSET_ORIGIN`.
 3. **Chave mestra.** Guarde uma cópia offline do arquivo de `REGISTRY_MASTER_KEY_FILE`, separada dos backups. Sem ela, os segredos de TOTP e os e-mails na fila não podem ser abertos, e um backup restaurado não fica utilizável.
 4. **Backups.**
-   - Agende `registry backup` e, em outro host, `registry verify-backup`.
+   - Agende `registry backup` e, em outro host, `registry verify-backup --identity /caminho/para/identidade.age` (a CLI exige a identidade; o host verificador também precisa das mesmas variáveis `REGISTRY_BACKUP_S3_*`).
    - Faça uma restauração de teste num diretório vazio antes de confiar neles.
    - Guarde a identidade `age` fora do servidor.
 5. **Atualizações.** As migrações só avançam e não têm volta. Antes de atualizar o binário:

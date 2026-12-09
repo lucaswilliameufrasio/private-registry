@@ -8,9 +8,17 @@
 //
 // Layout under the configured prefix:
 //
-//	objects/<workspace>/<sha256>.age      immutable, shared by every backup
-//	backups/<id>/database.age             encrypted dump
-//	backups/<id>/manifest.json            written last; a backup without it is incomplete
+//	objects/<workspace>/<sha256>.age              legacy, no recipient fingerprint
+//	objects/<recipient>/<workspace>/<sha256>.age  current recipient fingerprint
+//	backups/<id>/database.age                     encrypted dump
+//	backups/<id>/manifest.json                    written last; a backup without it is incomplete
+//
+// Objects are encrypted to the configured age recipient and the installation
+// never holds the identity. Rotating the recipient therefore cannot re-encrypt
+// existing objects: a new backup records the recipient fingerprint in its
+// manifest and writes its objects under that fingerprint's prefix, while old
+// backups keep pointing at the legacy path and remain restorable with the old
+// identity.
 //
 // The master key, secret files and configuration are not included.
 package fullbackup
@@ -55,6 +63,7 @@ const (
 )
 
 var backupIDPattern = regexp.MustCompile(`^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}$`)
+var fingerprintPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // Bucket is the narrow S3 surface the package uses.
 type Bucket struct {
@@ -69,6 +78,37 @@ func (b Bucket) key(parts ...string) string {
 		return path
 	}
 	return b.Prefix + "/" + path
+}
+
+// objectKey returns the stored path of an object for a recipient fingerprint.
+// An empty fingerprint is the legacy layout, used by manifests written before
+// recipient rotation existed.
+func (b Bucket) objectKey(fingerprint string, key storage.ObjectKey) string {
+	if fingerprint == "" {
+		return b.key("objects", key.WorkspaceID, key.SHA256+".age")
+	}
+	return b.key("objects", fingerprint, key.WorkspaceID, key.SHA256+".age")
+}
+
+// manifestObjectKey is the path a manifest expects for one of its objects.
+// Manifests without a fingerprint keep addressing the legacy layout.
+func manifestObjectKey(bucket Bucket, manifest Manifest, object ManifestObject) string {
+	return bucket.objectKey(manifest.RecipientFingerprint, storage.ObjectKey{WorkspaceID: object.WorkspaceID, SHA256: object.SHA256})
+}
+
+// recipientFingerprint identifies the age recipient so that objects encrypted
+// for different recipients never share a path. The recipient is public, so
+// hashing it leaks nothing.
+func recipientFingerprint(recipient age.Recipient) (string, error) {
+	if recipient == nil {
+		return "", errors.New("backup recipient is required")
+	}
+	text := strings.TrimSpace(fmt.Sprint(recipient))
+	if !strings.HasPrefix(text, "age1") || len(text) > 128 {
+		return "", errors.New("backup recipient does not expose a stable age fingerprint")
+	}
+	sum := sha256.Sum256([]byte(text))
+	return hex.EncodeToString(sum[:]), nil
 }
 
 func (b Bucket) put(ctx context.Context, key string, body io.ReadSeeker, size int64, exclusive bool) error {
@@ -122,15 +162,19 @@ func (b Bucket) delete(ctx context.Context, key string) error {
 // Manifest describes one complete backup. It contains identifiers and
 // digests, never package content or credentials.
 type Manifest struct {
-	Version        int              `json:"version"`
-	ID             string           `json:"id"`
-	InstallationID string           `json:"installation_id"`
-	CreatedAt      time.Time        `json:"created_at"`
-	Driver         string           `json:"database_driver"`
-	SchemaVersion  int              `json:"schema_version"`
-	DatabaseSHA256 string           `json:"database_sha256"`
-	DatabaseBytes  int64            `json:"database_bytes"`
-	Objects        []ManifestObject `json:"objects"`
+	Version        int       `json:"version"`
+	ID             string    `json:"id"`
+	InstallationID string    `json:"installation_id"`
+	CreatedAt      time.Time `json:"created_at"`
+	Driver         string    `json:"database_driver"`
+	SchemaVersion  int       `json:"schema_version"`
+	DatabaseSHA256 string    `json:"database_sha256"`
+	DatabaseBytes  int64     `json:"database_bytes"`
+	// RecipientFingerprint is the prefix holding this backup's objects. An
+	// empty value means a manifest written before rotation existed: its
+	// objects live in the legacy objects/<workspace>/<sha256>.age layout.
+	RecipientFingerprint string           `json:"recipient_fingerprint,omitempty"`
+	Objects              []ManifestObject `json:"objects"`
 }
 
 type ManifestObject struct {
@@ -184,6 +228,11 @@ func Run(ctx context.Context, options Options) (Report, error) {
 		return Report{}, errors.New("backup identity could not be created")
 	}
 	manifest := Manifest{Version: manifestVersion, ID: now.UTC().Format("20060102T150405Z") + "-" + hex.EncodeToString(suffix[:]), CreatedAt: now.UTC(), Driver: string(options.Driver), SchemaVersion: objectmaint.KnownSchemaVersion}
+	fingerprint, err := recipientFingerprint(options.Recipient)
+	if err != nil {
+		return Report{}, err
+	}
+	manifest.RecipientFingerprint = fingerprint
 	plaintext, err := os.CreateTemp(options.Staging, "database-*.dump")
 	if err != nil {
 		return Report{}, errors.New("database staging file could not be created")
@@ -247,7 +296,7 @@ func Run(ctx context.Context, options Options) (Report, error) {
 		return keys[i].SHA256 < keys[j].SHA256
 	})
 	for _, key := range keys {
-		objectSize, uploaded, err := backupObject(ctx, options, present, key)
+		objectSize, uploaded, err := backupObject(ctx, options, fingerprint, present, key)
 		if err != nil {
 			return Report{}, err
 		}
@@ -299,16 +348,16 @@ func readInstallation(ctx context.Context, db *sql.DB, driver config.DatabaseDri
 	return installation, referenced, nil
 }
 
-// backupObject uploads an object that the bucket does not hold yet, after
-// verifying it against its digest. Present objects are trusted by size here
-// and fully checked by Verify.
-func backupObject(ctx context.Context, options Options, present map[string]int64, key storage.ObjectKey) (int64, bool, error) {
+// backupObject uploads an object that the bucket does not hold yet under the
+// current recipient fingerprint, after verifying it against its digest.
+// Present objects are trusted by size here and fully checked by Verify.
+func backupObject(ctx context.Context, options Options, fingerprint string, present map[string]int64, key storage.ObjectKey) (int64, bool, error) {
 	reader, info, err := options.Store.Open(ctx, key)
 	if err != nil {
 		return 0, false, fmt.Errorf("object %s/%s is referenced but could not be read or failed verification: %w", key.WorkspaceID, key.SHA256, err)
 	}
 	defer reader.Close()
-	remote := options.Bucket.key("objects", key.WorkspaceID, key.SHA256+".age")
+	remote := options.Bucket.objectKey(fingerprint, key)
 	if _, exists := present[remote]; exists {
 		return info.Size, false, nil
 	}
@@ -668,7 +717,7 @@ func applyRetention(ctx context.Context, bucket Bucket, retain int) ([]string, e
 			return removed, fmt.Errorf("retained backup %s is unreadable; no objects were collected: %w", id, err)
 		}
 		for _, object := range manifest.Objects {
-			listed[bucket.key("objects", object.WorkspaceID, object.SHA256+".age")] = struct{}{}
+			listed[manifestObjectKey(bucket, manifest, object)] = struct{}{}
 		}
 	}
 	objects, err := bucket.list(ctx, "objects/")
@@ -695,13 +744,22 @@ func readManifest(ctx context.Context, bucket Bucket, id string) (Manifest, erro
 	if err := bucket.get(ctx, bucket.key("backups", id, "manifest.json"), maxManifestBytes, &document); err != nil {
 		return Manifest{}, fmt.Errorf("backup manifest could not be read: %w", err)
 	}
+	return decodeManifest(document.Bytes(), id)
+}
+
+// decodeManifest validates a stored manifest. A missing recipient fingerprint
+// is valid and means the legacy object layout.
+func decodeManifest(document []byte, id string) (Manifest, error) {
 	var manifest Manifest
-	decoder := json.NewDecoder(&document)
+	decoder := json.NewDecoder(bytes.NewReader(document))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&manifest); err != nil || manifest.Version != manifestVersion || manifest.ID != id || len(manifest.DatabaseSHA256) != 64 {
 		return Manifest{}, errors.New("backup manifest is malformed")
 	}
 	if _, err := uuid.Parse(manifest.InstallationID); err != nil {
+		return Manifest{}, errors.New("backup manifest is malformed")
+	}
+	if manifest.RecipientFingerprint != "" && !fingerprintPattern.MatchString(manifest.RecipientFingerprint) {
 		return Manifest{}, errors.New("backup manifest is malformed")
 	}
 	for _, object := range manifest.Objects {
