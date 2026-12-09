@@ -25,7 +25,8 @@ const KnownSchemaVersion = 48
 
 // referenceQueries list every column that can name a stored object. Rows are
 // counted whatever their state: an object referenced by an expired upload or a
-// rejected review is kept, which wastes space but never loses data.
+// rejected review is kept, which wastes space but never loses data. Backups use
+// this complete set.
 var referenceQueries = []string{
 	`SELECT workspace_id, sha256 FROM registry_generic_artifact_files`,
 	`SELECT workspace_id, object_sha256 FROM registry_generic_upload_sessions WHERE object_sha256 IS NOT NULL`,
@@ -44,6 +45,64 @@ var referenceQueries = []string{
 	`SELECT workspace_id, SUBSTR(digest, 8) FROM registry_oci_blobs`,
 	// Manifests live in the database; their references are recorded too.
 	`SELECT m.workspace_id, SUBSTR(r.referenced_digest, 8) FROM registry_oci_manifest_references r JOIN registry_oci_manifests m ON m.repository_id = r.repository_id AND m.digest = r.manifest_digest`,
+}
+
+// activeReferenceQueries keep published content and attempts that can still
+// become a publication. Failed attempts are handled separately by age, so their
+// storage can be reclaimed after reconciliation.
+var activeReferenceQueries = []string{
+	`SELECT workspace_id, sha256 FROM registry_generic_artifact_files`,
+	`SELECT workspace_id, object_sha256 FROM registry_generic_upload_sessions WHERE object_sha256 IS NOT NULL AND status IN ('uploaded', 'published') AND recovery_invalidated = 0`,
+	`SELECT workspace_id, expected_sha256 FROM registry_generic_upload_sessions WHERE status IN ('receiving', 'uploading', 'uploaded', 'published') AND recovery_invalidated = 0`,
+	`SELECT workspace_id, zip_sha256 FROM registry_go_module_versions`,
+	`SELECT workspace_id, zip_sha256 FROM registry_go_upload_sessions WHERE status IN ('receiving', 'uploading', 'uploaded') AND recovery_invalidated = 0`,
+	`SELECT workspace_id, archive_sha256 FROM registry_cargo_versions`,
+	`SELECT workspace_id, archive_sha256 FROM registry_cargo_reservations WHERE status IN ('reserved', 'uploading', 'uploaded') AND recovery_invalidated = 0`,
+	`SELECT workspace_id, metadata_sha256 FROM registry_cargo_reservations WHERE status IN ('reserved', 'uploading', 'uploaded') AND recovery_invalidated = 0`,
+	`SELECT workspace_id, tarball_sha256 FROM registry_npm_versions`,
+	`SELECT workspace_id, tarball_sha256 FROM registry_npm_reservations WHERE status IN ('reserved', 'uploading', 'uploaded') AND recovery_invalidated = 0`,
+	`SELECT workspace_id, metadata_sha256 FROM registry_npm_reservations WHERE status IN ('reserved', 'uploading', 'uploaded') AND recovery_invalidated = 0`,
+	`SELECT workspace_id, tarball_sha256 FROM registry_pub_versions`,
+	`SELECT workspace_id, tarball_sha256 FROM registry_pub_reservations WHERE status IN ('reserved', 'uploading', 'uploaded') AND recovery_invalidated = 0`,
+	`SELECT workspace_id, metadata_sha256 FROM registry_pub_reservations WHERE status IN ('reserved', 'uploading', 'uploaded') AND recovery_invalidated = 0`,
+	`SELECT workspace_id, SUBSTR(digest, 8) FROM registry_oci_blobs`,
+	`SELECT m.workspace_id, SUBSTR(r.referenced_digest, 8) FROM registry_oci_manifest_references r JOIN registry_oci_manifests m ON m.repository_id = r.repository_id AND m.digest = r.manifest_digest`,
+}
+
+type referenceQuery struct {
+	sql  string
+	args []any
+}
+
+func quotedQueries(queries []string) []referenceQuery {
+	converted := make([]referenceQuery, 0, len(queries))
+	for _, query := range queries {
+		converted = append(converted, referenceQuery{sql: query})
+	}
+	return converted
+}
+
+// failedReferenceQueries count abandoned attempts only while their grace window
+// is open. After reconciliation they stop holding storage that no published
+// version shares. The cutoff argument is the oldest attempt still counted.
+func failedReferenceQueries(cutoff time.Time, driver config.DatabaseDriver) []referenceQuery {
+	text := cutoff.UTC().Format(time.RFC3339Nano)
+	millis := cutoff.UTC().UnixMilli()
+	placeholder := "?"
+	if driver == config.Postgres {
+		placeholder = "$1"
+	}
+	queries := []referenceQuery{
+		{sql: `SELECT workspace_id, COALESCE(object_sha256, expected_sha256) FROM registry_generic_upload_sessions WHERE (status IN ('expired', 'rejected') OR recovery_invalidated = 1) AND updated_at >= ` + placeholder, args: []any{text}},
+		{sql: `SELECT workspace_id, zip_sha256 FROM registry_go_upload_sessions WHERE (status IN ('expired', 'rejected') OR recovery_invalidated = 1) AND expires_at_ms >= ` + placeholder, args: []any{millis}},
+		{sql: `SELECT workspace_id, archive_sha256 FROM registry_cargo_reservations WHERE (status IN ('expired', 'cancelled') OR recovery_invalidated = 1) AND expires_at_ms >= ` + placeholder, args: []any{millis}},
+		{sql: `SELECT workspace_id, metadata_sha256 FROM registry_cargo_reservations WHERE (status IN ('expired', 'cancelled') OR recovery_invalidated = 1) AND expires_at_ms >= ` + placeholder, args: []any{millis}},
+		{sql: `SELECT workspace_id, tarball_sha256 FROM registry_npm_reservations WHERE (status IN ('expired', 'cancelled') OR recovery_invalidated = 1) AND expires_at_ms >= ` + placeholder, args: []any{millis}},
+		{sql: `SELECT workspace_id, metadata_sha256 FROM registry_npm_reservations WHERE (status IN ('expired', 'cancelled') OR recovery_invalidated = 1) AND expires_at_ms >= ` + placeholder, args: []any{millis}},
+		{sql: `SELECT workspace_id, tarball_sha256 FROM registry_pub_reservations WHERE (status IN ('expired', 'cancelled') OR recovery_invalidated = 1) AND expires_at_ms >= ` + placeholder, args: []any{millis}},
+		{sql: `SELECT workspace_id, metadata_sha256 FROM registry_pub_reservations WHERE (status IN ('expired', 'cancelled') OR recovery_invalidated = 1) AND expires_at_ms >= ` + placeholder, args: []any{millis}},
+	}
+	return queries
 }
 
 // requiredQueries list the references that must have a stored object: what
@@ -66,7 +125,7 @@ var requiredQueries = []string{
 // RequiredObjectsTx returns the objects that must exist for the database in
 // tx to be served, inside the caller's transaction.
 func RequiredObjectsTx(ctx context.Context, tx *sql.Tx) (map[storage.ObjectKey]struct{}, error) {
-	return collectReferences(ctx, tx, requiredQueries)
+	return collectReferences(ctx, tx, quotedQueries(requiredQueries))
 }
 
 // RequiredObjects reads the objects the database must have to be served, in
@@ -93,7 +152,7 @@ func readObjects(ctx context.Context, db *sql.DB, driver config.DatabaseDriver, 
 		return nil, errors.New("object references could not be read")
 	}
 	defer func() { _ = tx.Rollback() }()
-	return collectReferences(ctx, tx, queries)
+	return collectReferences(ctx, tx, quotedQueries(queries))
 }
 
 // ReferencedObjectsTx reads every object reference inside the caller's
@@ -103,16 +162,16 @@ func ReferencedObjectsTx(ctx context.Context, tx *sql.Tx) (map[storage.ObjectKey
 	if tx == nil || ctx == nil {
 		return nil, errors.New("object reference parameters are invalid")
 	}
-	return collectReferences(ctx, tx, referenceQueries)
+	return collectReferences(ctx, tx, quotedQueries(referenceQueries))
 }
 
-func collectReferences(ctx context.Context, tx *sql.Tx, queries []string) (map[storage.ObjectKey]struct{}, error) {
+func collectReferences(ctx context.Context, tx *sql.Tx, queries []referenceQuery) (map[storage.ObjectKey]struct{}, error) {
 	if err := requireKnownSchema(ctx, tx); err != nil {
 		return nil, err
 	}
 	referenced := make(map[storage.ObjectKey]struct{})
 	for _, query := range queries {
-		rows, err := tx.QueryContext(ctx, query)
+		rows, err := tx.QueryContext(ctx, query.sql, query.args...)
 		if err != nil {
 			return nil, errors.New("object references could not be read")
 		}
@@ -139,6 +198,37 @@ func collectReferences(ctx context.Context, tx *sql.Tx, queries []string) (map[s
 	return referenced, nil
 }
 
+// collectibleObjects keeps published content, live attempts and failed attempts
+// still inside their grace window. It is the GC view, not the backup view: a
+// failed attempt older than cutoff stops holding an object that no published
+// version shares.
+func collectibleObjects(ctx context.Context, db *sql.DB, driver config.DatabaseDriver, cutoff time.Time) (map[storage.ObjectKey]struct{}, error) {
+	if db == nil || ctx == nil {
+		return nil, errors.New("object reference parameters are invalid")
+	}
+	options := &sql.TxOptions{ReadOnly: true}
+	if driver == config.Postgres {
+		options.Isolation = sql.LevelRepeatableRead
+	}
+	tx, err := db.BeginTx(ctx, options)
+	if err != nil {
+		return nil, errors.New("object references could not be read")
+	}
+	defer func() { _ = tx.Rollback() }()
+	referenced, err := collectReferences(ctx, tx, quotedQueries(activeReferenceQueries))
+	if err != nil {
+		return nil, err
+	}
+	failed, err := collectReferences(ctx, tx, failedReferenceQueries(cutoff, driver))
+	if err != nil {
+		return nil, err
+	}
+	for key := range failed {
+		referenced[key] = struct{}{}
+	}
+	return referenced, nil
+}
+
 type CollectionReport struct {
 	Scanned       int
 	Referenced    int
@@ -161,12 +251,12 @@ func Collect(ctx context.Context, db *sql.DB, driver config.DatabaseDriver, stor
 	if !ok {
 		return CollectionReport{}, errors.New("object storage cannot be listed")
 	}
-	referenced, err := ReferencedObjects(ctx, db, driver)
+	cutoff := now.Add(-grace)
+	referenced, err := collectibleObjects(ctx, db, driver, cutoff)
 	if err != nil {
 		return CollectionReport{}, err
 	}
 	var report CollectionReport
-	cutoff := now.Add(-grace)
 	err = walker.Walk(ctx, func(object storage.ListedObject) error {
 		report.Scanned++
 		if _, keep := referenced[object.Key]; keep {

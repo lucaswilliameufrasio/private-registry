@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"private-registry/internal/bootstrap"
 	"private-registry/internal/config"
 	"private-registry/internal/database"
@@ -29,6 +30,110 @@ import (
 func digestOf(content []byte) string {
 	sum := sha256.Sum256(content)
 	return hex.EncodeToString(sum[:])
+}
+
+func TestCollectionReconcilesFailedAttemptsByGrace(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	dataDir := filepath.Join(t.TempDir(), "data")
+	if err := os.Mkdir(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Config{DataDir: dataDir, DatabaseDriver: config.SQLite, DatabaseDSN: filepath.Join(dataDir, "registry.sqlite"), DatabaseMaxOpenConns: 4}
+	db, err := database.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := migrations.Migrate(ctx, db, cfg); err != nil {
+		t.Fatal(err)
+	}
+	owner, err := bootstrap.CreateFirstAdmin(ctx, db, config.SQLite, bootstrap.AdminInput{LoginName: "failed.owner", DisplayName: "Failed", Email: "failed@example.invalid", Password: []byte("synthetic-failed-password-never-reuse"), OperatorLabel: "synthetic-test-operator"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspaceService, err := workspaces.New(db, config.SQLite)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspace, err := workspaceService.CreateWorkspace(ctx, owner, "failed", "Failed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	repos, err := repositories.New(db, config.SQLite)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repository, err := repos.CreateWithFormat(ctx, owner, workspace.ID, "modules", "Modules", repositories.FormatGo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	store, err := storage.NewFileSystem(filepath.Join(root, "objects"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	put := func(content []byte) storage.ObjectKey {
+		t.Helper()
+		info, err := store.Put(ctx, workspace.ID, bytes.NewReader(content), 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(root, "objects", "objects", "workspaces", workspace.ID, info.Key.SHA256[:2], info.Key.SHA256)
+		when := time.Now().Add(-72 * time.Hour)
+		if err := os.Chtimes(path, when, when); err != nil {
+			t.Fatal(err)
+		}
+		return info.Key
+	}
+	failedOnly := put([]byte("failed attempt only"))
+	shared := put([]byte("shared with a published version"))
+	now := time.Now().UTC()
+	created := now.Add(-96 * time.Hour)
+	modBytes := []byte("module example.com/failed\n")
+
+	insertSession := func(module, version string, key storage.ObjectKey, expires time.Time) {
+		t.Helper()
+		_, err := db.ExecContext(ctx, `INSERT INTO registry_go_upload_sessions
+			(upload_session_id, workspace_id, repository_id, repository_format, module_path, version, mod_bytes, zip_sha256, zip_size, source_time, status, recovery_invalidated, object_verified, created_by, created_at_ms, expires_at_ms)
+			VALUES (?, ?, ?, 'go', ?, ?, ?, ?, ?, ?, 'expired', 1, 0, ?, ?, ?)`,
+			uuid.NewString(), workspace.ID, repository.ID, module, version, modBytes, key.SHA256, 1024, "2026-01-01T00:00:00Z", owner, created.UnixMilli(), expires.UnixMilli())
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	insertSession("example.com/failed", "v1.0.0", failedOnly, now.Add(-time.Hour))
+	insertSession("example.com/shared", "v1.0.0", shared, now.Add(-72*time.Hour))
+	if _, err := db.ExecContext(ctx, `INSERT INTO registry_go_module_versions
+		(module_version_id, workspace_id, repository_id, repository_format, module_path, version, mod_bytes, zip_sha256, zip_size, source_time, created_by, created_at)
+		VALUES (?, ?, ?, 'go', 'example.com/shared', 'v1.0.0', ?, ?, 1024, '2026-01-01T00:00:00Z', ?, ?)`,
+		uuid.NewString(), workspace.ID, repository.ID, modBytes, shared.SHA256, owner, now.Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+
+	report, err := objectmaint.Collect(ctx, db, config.SQLite, store, now, 24*time.Hour, false)
+	if err != nil || report.Referenced != 2 || report.Unreferenced != 0 {
+		t.Fatalf("pending failed attempts were not counted: %+v %v", report, err)
+	}
+	// The pending attempt has aged past reconciliation without any row change.
+	later := now.Add(72 * time.Hour)
+	report, err = objectmaint.Collect(ctx, db, config.SQLite, store, later, 24*time.Hour, false)
+	if err != nil || report.Referenced != 1 || report.Unreferenced != 1 {
+		t.Fatalf("reconciled failed attempt: %+v %v", report, err)
+	}
+	report, err = objectmaint.Collect(ctx, db, config.SQLite, store, later, 24*time.Hour, true)
+	if err != nil || report.Deleted != 1 {
+		t.Fatalf("collect reconciled failed attempt: %+v %v", report, err)
+	}
+	if reader, _, err := store.Open(ctx, failedOnly); err == nil {
+		_ = reader.Close()
+		t.Fatal("failed-only object survived collection")
+	}
+	reader, _, err := store.Open(ctx, shared)
+	if err != nil {
+		t.Fatalf("shared published object was collected: %v", err)
+	}
+	_ = reader.Close()
 }
 
 func TestSQLiteObjectCollection(t *testing.T) {
