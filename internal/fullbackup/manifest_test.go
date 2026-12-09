@@ -25,7 +25,7 @@ func manifestDocument(t *testing.T, fingerprint string) []byte {
 		InstallationID:       testInstallationID,
 		CreatedAt:            time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
 		Driver:               "sqlite",
-		SchemaVersion:        47,
+		SchemaVersion:        48,
 		DatabaseSHA256:       strings.Repeat("b", 64),
 		DatabaseBytes:        128,
 		RecipientFingerprint: fingerprint,

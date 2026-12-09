@@ -66,7 +66,9 @@ func exercisePubFormatUpgrade(t *testing.T, ctx context.Context, db *sql.DB, cfg
 	delete(old, "sql/sqlite/000046_email_delivery.sql")
 	delete(old, "sql/postgres/000046_email_delivery.sql")
 	delete(old, "sql/sqlite/000047_email_failures.sql")
+	delete(old, "sql/sqlite/000048_job_dead_letter_code.sql")
 	delete(old, "sql/postgres/000047_email_failures.sql")
+	delete(old, "sql/postgres/000048_job_dead_letter_code.sql")
 	if report, err := migrateWithFS(ctx, db, cfg, old); err != nil || report.CurrentVersion != 32 {
 		t.Fatalf("prepare v32 fixture: %+v err=%v", report, err)
 	}
@@ -108,7 +110,7 @@ func exercisePubFormatUpgrade(t *testing.T, ctx context.Context, db *sql.DB, cfg
 		}
 	} else {
 		report, err := Migrate(ctx, db, cfg)
-		if err != nil || report.CurrentVersion != 47 || len(report.AppliedVersions) != 15 || report.AppliedVersions[0] != 33 || report.AppliedVersions[1] != 34 || report.AppliedVersions[2] != 35 || report.AppliedVersions[3] != 36 || report.AppliedVersions[4] != 37 || report.AppliedVersions[5] != 38 || report.AppliedVersions[6] != 39 || report.AppliedVersions[7] != 40 || report.AppliedVersions[8] != 41 || report.AppliedVersions[9] != 42 || report.AppliedVersions[10] != 43 || report.AppliedVersions[11] != 44 || report.AppliedVersions[12] != 45 || report.AppliedVersions[13] != 46 || report.AppliedVersions[14] != 47 {
+		if err != nil || report.CurrentVersion != 48 || len(report.AppliedVersions) != 16 || report.AppliedVersions[0] != 33 || report.AppliedVersions[1] != 34 || report.AppliedVersions[2] != 35 || report.AppliedVersions[3] != 36 || report.AppliedVersions[4] != 37 || report.AppliedVersions[5] != 38 || report.AppliedVersions[6] != 39 || report.AppliedVersions[7] != 40 || report.AppliedVersions[8] != 41 || report.AppliedVersions[9] != 42 || report.AppliedVersions[10] != 43 || report.AppliedVersions[11] != 44 || report.AppliedVersions[12] != 45 || report.AppliedVersions[13] != 46 || report.AppliedVersions[14] != 47 || report.AppliedVersions[15] != 48 {
 			t.Fatalf("Pub format upgrade: %+v err=%v", report, err)
 		}
 		if err := VerifyCurrent(ctx, db, cfg.DatabaseDriver, report.InstallationID); err != nil {

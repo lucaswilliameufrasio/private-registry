@@ -101,7 +101,7 @@ func exerciseQueue(t *testing.T, db *sql.DB, driver config.DatabaseDriver) {
 	if err != nil || third.Attempts != 3 {
 		t.Fatalf("retry claim = %+v, %v", third, err)
 	}
-	if err := q.Finish(ctx, id, third.LeaseToken, false, now.Add(121*time.Second), now.Add(3*time.Minute)); err != nil {
+	if err := q.Finish(ctx, id, third.LeaseToken, false, now.Add(121*time.Second), now.Add(3*time.Minute), "permanent_rejection"); err != nil {
 		t.Fatal("dead-letter exhausted job:", err)
 	}
 	if _, err := q.Claim(ctx, "expire-upload", now.Add(4*time.Minute), time.Minute); !errors.Is(err, ErrNoJob) {
@@ -159,5 +159,27 @@ func exerciseQueue(t *testing.T, db *sql.DB, driver config.DatabaseDriver) {
 	var revision int64
 	if err := db.QueryRowContext(ctx, `SELECT status, last_failure_code, revision FROM registry_jobs WHERE job_id = `+q.bind(1), expiredID).Scan(&status, &reason, &revision); err != nil || status != "dead" || reason != "lease_expired" || revision != 2 {
 		t.Fatalf("expired lease status=%q reason=%q revision=%d err=%v", status, reason, revision, err)
+	}
+	var deadReason string
+	if err := db.QueryRowContext(ctx, `SELECT dead_letter_code FROM registry_jobs WHERE job_id = `+q.bind(1), id).Scan(&deadReason); err != nil || deadReason != "permanent_rejection" {
+		t.Fatalf("dead job reason=%q err=%v; want permanent_rejection", deadReason, err)
+	}
+
+	abandonID, err := q.Enqueue(ctx, "abandon-key", "abandon-probe", "{}", 1, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	abandoned, err := q.Claim(ctx, "abandon-probe", now, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Abandon(ctx, abandonID, abandoned.LeaseToken, now.Add(time.Second), "unreadable_payload"); err != nil {
+		t.Fatal("abandon job:", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT status, dead_letter_code FROM registry_jobs WHERE job_id = `+q.bind(1), abandonID).Scan(&status, &deadReason); err != nil || status != "dead" || deadReason != "unreadable_payload" {
+		t.Fatalf("abandoned job status=%q reason=%q err=%v", status, deadReason, err)
+	}
+	if err := q.Abandon(ctx, abandonID, abandoned.LeaseToken, now.Add(2*time.Second), "bad code"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("invalid failure code = %v; want ErrInvalid", err)
 	}
 }
