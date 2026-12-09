@@ -305,7 +305,10 @@ function loginPage(params) {
   root.append(el("div", { class: "panel" }, el("h1", {}, "Entrar"), stage));
   const errorCode = params.get("error");
   if (errorCode) toast(errorCode === "PASSKEY_REQUIRED" ? MESSAGES.PASSKEY_REQUIRED : "A autenticação externa falhou.", true);
-  if (params.get("stage")) nextStage(params.get("stage"));
+  const pendingStage = params.get("stage") ||
+    (state.session && state.session.level === "enrollment_only" ? "mfa_enrollment" : "") ||
+    (state.session && state.session.level === "mfa_challenge" ? "mfa_challenge" : "");
+  if (pendingStage) nextStage(pendingStage).catch((error) => toast(error.message, true));
   return root;
 }
 
