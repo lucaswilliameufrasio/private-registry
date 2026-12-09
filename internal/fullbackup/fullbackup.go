@@ -643,7 +643,10 @@ func referencesInTx(ctx context.Context, tx *sql.Tx) (map[storage.ObjectKey]stru
 	return objectmaint.RequiredObjectsTx(ctx, tx)
 }
 
-// ListBackups returns the IDs of complete backups, newest first.
+// ListBackups returns the IDs of complete backups, newest first. The ID second
+// is not enough to order backups created in the same second, so manifests in a
+// shared second are read for their created_at. A missing or unreadable manifest
+// falls back to the ID, which keeps historical backups listable and restorable.
 func ListBackups(ctx context.Context, bucket Bucket) ([]string, error) {
 	found, err := bucket.list(ctx, "backups/")
 	if err != nil {
@@ -657,8 +660,53 @@ func ListBackups(ctx context.Context, bucket Bucket) ([]string, error) {
 			ids = append(ids, id)
 		}
 	}
-	sort.Sort(sort.Reverse(sort.StringSlice(ids)))
-	return ids, nil
+	type entry = backupOrderEntry
+	entries := make([]entry, 0, len(ids))
+	for _, id := range ids {
+		created, err := time.Parse("20060102T150405Z", id[:16])
+		if err != nil {
+			created = time.Time{}
+		}
+		entries = append(entries, entry{id: id, created: created})
+	}
+	// Sort by ID first so backups created in the same second are adjacent.
+	sort.Slice(entries, func(i, j int) bool { return entries[i].id > entries[j].id })
+	// Read manifests only where the ID cannot order the backups.
+	for start := 0; start < len(entries); {
+		end := start + 1
+		for end < len(entries) && entries[end].id[:16] == entries[start].id[:16] {
+			end++
+		}
+		if end-start > 1 {
+			for index := start; index < end; index++ {
+				manifest, err := readManifest(ctx, bucket, entries[index].id)
+				if err == nil && !manifest.CreatedAt.IsZero() {
+					entries[index].created = manifest.CreatedAt.UTC()
+				}
+			}
+		}
+		start = end
+	}
+	sortBackupEntries(entries)
+	ordered := make([]string, 0, len(entries))
+	for _, item := range entries {
+		ordered = append(ordered, item.id)
+	}
+	return ordered, nil
+}
+
+type backupOrderEntry struct {
+	id      string
+	created time.Time
+}
+
+func sortBackupEntries(entries []backupOrderEntry) {
+	sort.Slice(entries, func(i, j int) bool {
+		if !entries[i].created.Equal(entries[j].created) {
+			return entries[i].created.After(entries[j].created)
+		}
+		return entries[i].id > entries[j].id
+	})
 }
 
 // applyRetention keeps the newest retain complete backups, deletes the
