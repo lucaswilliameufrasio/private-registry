@@ -10,7 +10,7 @@ SQLite e PostgreSQL precisam evoluir com schema equivalente, histórico verific�
 ## Decisão
 
 - Usar Goose 3.29.0 para interpretar e executar apenas migrations SQL embutidas, em diretórios separados `sqlite/` e `postgres/`. Não aceitar migrations Go nem `NO TRANSACTION` nesta fundação.
-- Registrar SHA-256 do conteúdo exato de cada migration em `registry_migration_checksums` antes de executá-la. Rejeitar checksum divergente, versão registrada sem arquivo e histórico aplicado sem checksum verificável.
+- Registrar SHA-256 do conteúdo exato de cada migration em `registry_migration_checksums` antes de executá-la. A imutabilidade vale apenas para migration já registrada como aplicada: uma migration ainda pendente pode ser corrigida, e seu checksum gravado acompanha o arquivo atual. Rejeitar alteração de migration aplicada, versão registrada sem arquivo, histórico aplicado sem checksum verificável e versão desconhecida pelo binário (por exemplo, backup mais novo, mesmo pendente).
 - Registrar tentativas em `registry_migration_attempts`; sucesso, falha controlada e execução interrompida ficam distinguíveis, sem persistir texto bruto de erro potencialmente sensível.
 - Manter lock durante preflight, checksum e execução: advisory session lock no PostgreSQL; `flock` em sidecar ao arquivo SQLite local. Isso atende uma instalação ativa em host local, não multi-host nem filesystem de rede.
 - A primeira migration cria o registro singleton da instalação. O ID é UUIDv7 e persiste através de reinícios/restores.

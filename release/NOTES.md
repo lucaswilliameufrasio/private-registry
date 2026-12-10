@@ -6,7 +6,7 @@ para as mesmas plataformas, launcher Linux, SBOM CycloneDX e manifesto SHA-256 a
 O `build.json` identifica o commit base e a cópia dos arquivos de build.
 
 - **Compatibilidade:** pré-1.0; ainda não há matriz de versões suportadas.
-  Referência de upgrade SQLite: `e15532d`, schema 47, para o schema 51.
+  Referência de upgrade SQLite: `e15532d`, schema 47, para o schema 52.
 - **Sandbox obrigatória:** `registry` exige namespace de rede dedicado
   e `nft`, inclusive para `migrate`. A imagem inclui o runtime Alpine com
   nftables; use o perfil rootless descrito em `LOCAL.md`. Para instalar

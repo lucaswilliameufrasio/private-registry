@@ -37,7 +37,7 @@ func TestSQLiteOCIReferrersUpgrade(t *testing.T) {
 func exerciseOCIReferrersUpgrade(t *testing.T, ctx context.Context, db *sql.DB, cfg config.Config, dialect goose.Dialect) {
 	t.Helper()
 	dir := "sql/" + string(cfg.DatabaseDriver)
-	last := dir + "/000051_oci_referrers.sql"
+	last := dir + "/000052_oci_referrers.sql"
 	files, err := fs.Glob(embeddedMigrations, dir+"/*.sql")
 	if err != nil {
 		t.Fatal(err)

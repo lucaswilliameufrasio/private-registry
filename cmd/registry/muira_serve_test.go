@@ -100,8 +100,12 @@ func TestServeMuiraSignInRequiresOptIn(t *testing.T) {
 			serverCtx, stop := context.WithCancel(ctx)
 			result := make(chan error, 1)
 			go func() { result <- run(serverCtx, []string{"serve"}, logger) }()
+			stopped := false
 			defer func() {
 				stop()
+				if stopped {
+					return
+				}
 				if err := <-result; err != nil && !errors.Is(err, context.Canceled) {
 					t.Errorf("stop server: %v", err)
 				}
@@ -121,6 +125,7 @@ func TestServeMuiraSignInRequiresOptIn(t *testing.T) {
 				case <-ctx.Done():
 					t.Fatal("server did not become ready")
 				case err := <-result:
+					stopped = true
 					t.Fatalf("server stopped during startup: %v", err)
 				case <-time.After(20 * time.Millisecond):
 				}

@@ -35,6 +35,15 @@ func NewFileSystem(root string) (*FileSystem, error) {
 		return nil, errors.New("filesystem storage root must be a valid path")
 	}
 	absoluteRoot = filepath.Clean(absoluteRoot)
+	// The root itself may be a link to a real private directory, an
+	// arrangement operators use to move the store between volumes. Resolve it
+	// once so the strict symlink refusal below still protects every directory
+	// inside the store.
+	if resolved, err := filepath.EvalSymlinks(absoluteRoot); err == nil {
+		absoluteRoot = resolved
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return nil, errors.New("filesystem storage root could not be resolved")
+	}
 	if err := os.MkdirAll(absoluteRoot, 0o700); err != nil {
 		return nil, errors.New("filesystem storage root could not be created")
 	}
@@ -98,10 +107,15 @@ func (s *FileSystem) Put(
 	}()
 
 	digest := sha256.New()
-	limited := &io.LimitedReader{R: contextReader{ctx: ctx, reader: source}, N: maxBytes + 1}
+	source, stopSource := cancelableSource(ctx, source)
+	defer stopSource()
+	limited := &io.LimitedReader{R: source, N: maxBytes + 1}
 	size, copyErr := io.Copy(io.MultiWriter(temporary, digest), limited)
 	if copyErr != nil {
 		_ = temporary.Close()
+		if err := ctx.Err(); err != nil {
+			return ObjectInfo{}, err
+		}
 		return ObjectInfo{}, errors.Join(errors.New("object stream could not be staged"), copyErr)
 	}
 	if size > maxBytes {

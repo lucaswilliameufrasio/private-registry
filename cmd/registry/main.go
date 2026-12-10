@@ -838,11 +838,28 @@ func recoverObjectMaintenance(ctx context.Context, db *sql.DB, cfg config.Config
 	})
 }
 
+// requireObjectStoreDirectory refuses a missing or non-directory object store
+// before FileSystem would create it. Stat intentionally resolves symlinks: an
+// installation may keep object-store as a link to a real private directory.
+func requireObjectStoreDirectory(path string) error {
+	if info, err := os.Stat(path); err != nil || !info.IsDir() {
+		return errors.New("migrate-objects requires an existing filesystem object store at " + path + "; nothing was copied")
+	}
+	return nil
+}
+
 func copyStoredObjects(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	if cfg.Storage.Driver != config.StorageS3 {
 		return errors.New("migrate-objects copies the filesystem object store into S3; configure REGISTRY_STORAGE_DRIVER=s3 and its destination first")
 	}
-	source, err := storage.NewFileSystem(filepath.Join(cfg.DataDir, "object-store"))
+	sourcePath := filepath.Join(cfg.DataDir, "object-store")
+	// NewFileSystem creates a missing root, which would turn a wrong data
+	// directory into a successful migration of an empty store. Stat follows
+	// a symlinked object-store to its target, matching NewFileSystem.
+	if err := requireObjectStoreDirectory(sourcePath); err != nil {
+		return err
+	}
+	source, err := storage.NewFileSystem(sourcePath)
 	if err != nil {
 		return err
 	}

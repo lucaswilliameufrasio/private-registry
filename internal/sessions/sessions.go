@@ -89,6 +89,20 @@ func New(db *sql.DB, driver config.DatabaseDriver) (*Store, error) {
 // must select the level only after completing the corresponding authentication
 // policy; LevelEnrollmentOnly must be restricted to factor setup.
 func (s *Store) Create(ctx context.Context, userID string, level Level) (credentials Credentials, retErr error) {
+	return s.create(ctx, userID, level, nil)
+}
+
+// CreateGuarded creates a session like Create, but only after guard approves
+// the locked account row. The guard runs in the same transaction that inserts
+// the session, so a credential change committed before the lock is observed and
+// one committed after it revokes the session through the account's normal
+// recovery path. It lets sign-in refuse credentials that changed while the
+// password or second factor was being verified.
+func (s *Store) CreateGuarded(ctx context.Context, userID string, level Level, guard func(context.Context, *sql.Tx) error) (credentials Credentials, retErr error) {
+	return s.create(ctx, userID, level, guard)
+}
+
+func (s *Store) create(ctx context.Context, userID string, level Level, guard func(context.Context, *sql.Tx) error) (credentials Credentials, retErr error) {
 	if err := s.validate(); err != nil {
 		return Credentials{}, err
 	}
@@ -116,6 +130,11 @@ func (s *Store) Create(ctx context.Context, userID string, level Level) (credent
 	defer rollbackTransaction(tx, &retErr)
 	if err := lockActiveUser(ctx, tx, s.driver, normalizedUserID); err != nil {
 		return Credentials{}, err
+	}
+	if guard != nil {
+		if err := guard(ctx, tx); err != nil {
+			return Credentials{}, err
+		}
 	}
 	credentials, err = s.createInTransaction(ctx, tx, normalizedUserID, level, now)
 	if err != nil {

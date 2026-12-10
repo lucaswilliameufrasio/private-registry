@@ -116,6 +116,25 @@ func TestRecoveryDrillCommandHelper(t *testing.T) {
 		t.Fatal("recovery drill subprocess requires a command")
 	}
 	args := os.Args[3:]
+	if args[0] == "active-run" {
+		cfg, err := config.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		db, err := database.Open(t.Context(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var id string
+		if err := db.QueryRowContext(t.Context(), `SELECT id FROM registry_object_operation_runs WHERE finished_at IS NULL`).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		fmt.Println(id)
+		os.Exit(0)
+	}
 	if args[0] != "seed-admin" {
 		os.Args = append(os.Args[:1], args...)
 		runCLI()
@@ -139,6 +158,13 @@ func TestRecoveryDrillCommandHelper(t *testing.T) {
 	fmt.Println(admin)
 	// Bypass the testing runner's PASS footer: stdout carries the fixture ID.
 	os.Exit(0)
+}
+
+// activeOperationRun returns the id of the object-operation reservation the
+// restored database carries from the source installation.
+func (r *recoveryDrillRegistry) activeOperationRun(t *testing.T) string {
+	t.Helper()
+	return strings.TrimSpace(r.mustRun("active-run"))
 }
 
 func (r *recoveryDrillRegistry) mustRun(args ...string) string {

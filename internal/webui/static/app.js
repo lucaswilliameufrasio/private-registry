@@ -17,6 +17,7 @@ const UUID_PATTERN = "[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}";
 const UUID = new RegExp("^" + UUID_PATTERN + "$");
 const MESSAGES = {
   authentication_failed: "Não foi possível autenticar.",
+  PASSKEY_REQUIRED: "Use sua passkey para entrar.",
   mfa_required: "Esta ação exige um segundo fator. Cadastre TOTP ou uma passkey em Conta.",
   reauthentication_required: "Por segurança, entre de novo para confirmar sua identidade.",
   csrf_failed: "Sessão inválida. Recarregue a página.",
@@ -137,6 +138,38 @@ function table(headers, rows, emptyMessage = "Nada aqui ainda.") {
   return el("div", { class: "table-scroll" },
     el("table", {}, el("thead", {}, el("tr", {}, headers.map((h) => el("th", { scope: "col" }, h)))),
       el("tbody", {}, rows.length ? rows : el("tr", {}, el("td", { colspan: headers.length, class: "empty-state" }, emptyMessage)))));
+}
+
+// pagedTable owns one bounded list and its "load more" control. fetchPage
+// receives the cursor and returns the rows plus the next cursor.
+function pagedTable(headers, fetchPage, emptyMessage = "Nada aqui ainda.") {
+  const rows = [];
+  const tableHost = el("div");
+  const button = el("button", { type: "button", class: "secondary", hidden: true }, "Carregar mais");
+  let cursor = "";
+  let loading = false;
+  function draw() {
+    tableHost.replaceChildren(table(headers, rows, emptyMessage));
+    button.hidden = !button.dataset.more;
+  }
+  async function load() {
+    if (loading || button.dataset.done === "1") return;
+    loading = true;
+    button.disabled = true;
+    try {
+      const page = await fetchPage(cursor);
+      rows.push(...page.rows);
+      cursor = page.cursor || "";
+      button.dataset.more = page.more ? "1" : "";
+      button.dataset.done = page.more ? "" : "1";
+      draw();
+    } finally {
+      loading = false;
+      button.disabled = false;
+    }
+  }
+  button.addEventListener("click", () => { load().catch(() => {}); });
+  return { node: el("div", {}, tableHost, button), load, rows };
 }
 
 function secret(title, value, note) {
@@ -367,16 +400,28 @@ function loginPage(params) {
   const forgot = state.methods && state.methods.email_recovery ? el("p", { class: "muted" }, el("a", { href: "#/forgot" }, "Esqueci minha senha")) : "";
   show(passwordForm, methods, forgot);
   root.append(el("div", { class: "panel" }, pageHeading("Acesso à instalação", "Entrar", "Use sua conta para acessar os workspaces desta instalação."), stage));
-  if (params.get("error")) toast("A autenticação externa falhou.", true);
-  if (params.get("stage")) nextStage(params.get("stage"));
+  const errorCode = params.get("error");
+  if (errorCode) toast(errorCode === "PASSKEY_REQUIRED" ? MESSAGES.PASSKEY_REQUIRED : "A autenticação externa falhou.", true);
+  const pendingStage = params.get("stage") ||
+    (state.session && state.session.level === "enrollment_only" ? "mfa_enrollment" : "") ||
+    (state.session && state.session.level === "mfa_challenge" ? "mfa_challenge" : "");
+  if (pendingStage) nextStage(pendingStage).catch((error) => toast(error.message, true));
   return root;
 }
 
 async function workspacesPage() {
-  const data = await when(api("GET", "/api/v1/workspaces?limit=100"));
-  const rows = data.workspaces.map((w) => el("tr", {}, el("td", {}, el("a", { href: "#/w/" + w.workspace_id }, w.display_name)), el("td", {}, el("code", {}, w.slug)), el("td", {}, w.role)));
+  const listing = pagedTable(["Nome", "Slug", "Seu papel"], async (cursor) => {
+    const suffix = cursor ? "&after_workspace_id=" + encodeURIComponent(cursor) : "";
+    const data = await when(api("GET", "/api/v1/workspaces?limit=50" + suffix));
+    return {
+      rows: data.workspaces.map((w) => el("tr", {}, el("td", {}, el("a", { href: "#/w/" + w.workspace_id }, w.display_name)), el("td", {}, el("code", {}, w.slug)), el("td", {}, w.role))),
+      more: data.has_more,
+      cursor: data.next_cursor,
+    };
+  }, "Você ainda não tem workspaces. Crie um abaixo para começar.");
+  await listing.load();
   return el("div", {}, pageHeading("Catálogo", "Workspaces", "Escolha um workspace para acessar seus repositórios e membros."),
-    el("div", { class: "panel" }, table(["Nome", "Slug", "Seu papel"], rows, "Você ainda não tem workspaces. Crie um abaixo para começar.")),
+    el("div", { class: "panel" }, listing.node),
     el("div", { class: "panel" }, el("h2", {}, "Novo workspace"), form("Criar", [el("div", { class: "row" }, el("div", {}, field("Slug", input("slug", { required: true, pattern: "[a-z0-9-]+" }))), el("div", {}, field("Nome", input("display_name", { required: true }))))], async (form) => {
       const created = await when(api("POST", "/api/v1/workspaces", { slug: form.get("slug"), display_name: form.get("display_name") }));
       go("#/w/" + created.workspace_id);
@@ -453,9 +498,17 @@ async function workspaceRepositoryTool(workspace, tab, params) {
 }
 
 async function repositoriesTab(workspace, manager) {
-  const data = await when(api("GET", "/api/v1/workspaces/" + workspace + "/repositories?limit=100"));
-  const rows = data.repositories.map((r) => el("tr", {}, el("td", {}, el("a", { href: "#/w/" + workspace + "/r/" + r.repository_id }, r.display_name)), el("td", {}, el("span", { class: "badge format" }, r.format)), el("td", {}, VISIBILITY[r.visibility] || r.visibility)));
-  const nodes = [el("div", { class: "panel" }, table(["Repositório", "Formato", "Visibilidade"], rows))];
+  const listing = pagedTable(["Repositório", "Formato", "Visibilidade"], async (cursor) => {
+    const suffix = cursor ? "&after_repository_id=" + encodeURIComponent(cursor) : "";
+    const data = await when(api("GET", "/api/v1/workspaces/" + workspace + "/repositories?limit=50" + suffix));
+    return {
+      rows: data.repositories.map((r) => el("tr", {}, el("td", {}, el("a", { href: "#/w/" + workspace + "/r/" + r.repository_id }, r.display_name)), el("td", {}, el("span", { class: "badge format" }, r.format)), el("td", {}, VISIBILITY[r.visibility] || r.visibility))),
+      more: data.has_more,
+      cursor: data.next_cursor,
+    };
+  });
+  await listing.load();
+  const nodes = [el("div", { class: "panel" }, listing.node)];
   if (manager) {
     nodes.push(el("div", { class: "panel" }, el("h2", {}, "Novo repositório"), form("Criar", [el("div", { class: "row" }, el("div", {}, field("Slug", input("slug", { required: true }))), el("div", {}, field("Nome", input("display_name", { required: true }))), el("div", {}, field("Formato", select("format", FORMATS, "npm"))))], async (form) => {
       const created = await when(api("POST", "/api/v1/workspaces/" + workspace + "/repositories", { slug: form.get("slug"), display_name: form.get("display_name"), format: form.get("format") }));
@@ -609,50 +662,80 @@ function setupTab(workspace, repository) {
 
 async function tokensTab(workspace, repository) {
   const shown = el("div");
-  const listing = el("div", { class: "panel" });
+  const tableHost = el("div");
+  const more = el("button", { type: "button", class: "secondary", hidden: true }, "Carregar mais");
+  const listing = el("div", { class: "panel" }, tableHost, more);
   const writePath = WRITE_TOKEN_PATHS[repository.format];
-  async function refresh() {
-    const lists = [["read", "Leitura", "/api/v1/personal-read-tokens/", (await when(api("GET", "/api/v1/personal-read-tokens?limit=100"))).tokens]];
-    if (writePath) lists.push(["write", "Escrita", "/api/v1/" + writePath + "/", (await when(api("GET", "/api/v1/" + writePath + "?limit=100"))).tokens]);
-    const rows = [];
-    for (const [, label, path, tokens] of lists) {
-      for (const t of tokens.filter((t) => t.repository_id === repository.repository_id)) {
-        rows.push(el("tr", {}, el("td", {}, label), el("td", {}, formatDate(t.expires_at)), el("td", {}, t.revoked ? "revogado" : "ativo"),
-          el("td", {}, t.revoked ? "" : el("button", { class: "danger", type: "button", onclick: async () => {
-            await when(api("DELETE", path + t.token_id));
-            await refresh();
-          } }, "Revogar"))));
-      }
-    }
-    listing.replaceChildren(table(["Tipo", "Expira", "Estado", ""], rows));
+  const kinds = [{ kind: "read", label: "Leitura", path: "/api/v1/personal-read-tokens" }];
+  if (writePath) kinds.push({ kind: "write", label: "Escrita", path: "/api/v1/" + writePath });
+  const rows = [];
+  const pages = kinds.map(() => ({ cursor: "", more: true }));
+  function draw() {
+    tableHost.replaceChildren(table(["Tipo", "Expira", "Estado", ""], rows));
+    more.hidden = !pages.some((page) => page.more);
   }
-  await refresh();
-  const kinds = ["read"].concat(writePath ? ["write"] : []);
-  return el("div", {}, shown, el("div", { class: "panel" }, el("h2", {}, "Novo token"), el("p", { class: "muted" }, "Precisa de grant no repositório e de MFA recente."), form("Gerar", [el("div", { class: "row" }, el("div", {}, field("Tipo", select("kind", kinds, "read"))), el("div", {}, field("Validade (dias, até 30)", input("days", { type: "number", min: "1", max: "30", value: "30" }))))], async (form) => {
+  async function loadPage(index) {
+    const page = pages[index];
+    if (!page.more) return;
+    const suffix = page.cursor ? "&after_token_id=" + encodeURIComponent(page.cursor) : "";
+    const data = await when(api("GET", kinds[index].path + "?limit=50" + suffix));
+    page.cursor = data.next_cursor || "";
+    page.more = !!data.has_more;
+    for (const t of data.tokens.filter((item) => item.repository_id === repository.repository_id)) {
+      rows.push(el("tr", {}, el("td", {}, kinds[index].label), el("td", {}, formatDate(t.expires_at)), el("td", {}, t.revoked ? "revogado" : "ativo"),
+        el("td", {}, t.revoked ? "" : el("button", { class: "danger", type: "button", onclick: async () => {
+          await when(api("DELETE", kinds[index].path + "/" + t.token_id));
+          await reset();
+        } }, "Revogar"))));
+    }
+  }
+  async function loadMore() {
+    await Promise.all(kinds.map((_, index) => loadPage(index)));
+    draw();
+  }
+  async function reset() {
+    rows.length = 0;
+    for (const page of pages) { page.cursor = ""; page.more = true; }
+    draw();
+    await loadMore();
+  }
+  more.addEventListener("click", () => { loadMore().catch(() => {}); });
+  await reset();
+  const kindsAvailable = ["read"].concat(writePath ? ["write"] : []);
+  return el("div", {}, shown, el("div", { class: "panel" }, el("h2", {}, "Novo token"), el("p", { class: "muted" }, "Precisa de grant no repositório e de MFA recente."), form("Gerar", [el("div", { class: "row" }, el("div", {}, field("Tipo", select("kind", kindsAvailable, "read"))), el("div", {}, field("Validade (dias, até 30)", input("days", { type: "number", min: "1", max: "30", value: "30" }))))], async (form) => {
     const path = form.get("kind") === "read" ? "personal-read-tokens" : writePath;
     const issued = await when(api("POST", "/api/v1/workspaces/" + workspace + "/repositories/" + repository.repository_id + "/" + path, { ttl_seconds: ttlSeconds(form.get("days")) }));
     shown.replaceChildren(secret("Token", issued.bearer));
-    await refresh();
+    await reset();
   })), listing);
 }
 
 async function grantsTab(workspace, repository) {
   const base = "/api/v1/workspaces/" + workspace + "/repositories/" + repository.repository_id + "/grants";
-  let grants;
-  try { grants = await api("GET", base + "?limit=100"); } catch (error) {
-    return el("div", { class: "panel muted" }, error.status === 403 ? "Só owners e administradores do workspace gerenciam acesso." : error.message);
-  }
   const members = await when(api("GET", "/api/v1/workspaces/" + workspace + "/members"));
   const names = Object.fromEntries(members.members.map((m) => [m.user_id, m.display_name]));
-  const rows = grants.grants.map((g) => el("tr", {}, el("td", {}, names[g.user_id] || g.user_id), el("td", {}, g.role), el("td", {}, formatDate(g.granted_at)),
-    el("td", {}, g.scim_mapping_id ? el("span", { class: "muted" }, "Gerenciado por SCIM") : el("button", { class: "danger", type: "button", onclick: async () => {
-      await when(api("DELETE", base + "/" + g.user_id + "/" + g.role));
-      go("#/w/" + workspace + "/r/" + repository.repository_id + "/grants");
-    } }, "Revogar"))));
+  const listing = pagedTable(["Quem", "Papel", "Desde", ""], async (cursor) => {
+    const suffix = cursor ? "&after_grant_id=" + encodeURIComponent(cursor) : "";
+    const data = await api("GET", base + "?limit=50" + suffix);
+    return {
+      rows: data.grants.map((g) => el("tr", {}, el("td", {}, names[g.user_id] || g.user_id), el("td", {}, g.role), el("td", {}, formatDate(g.granted_at)),
+        el("td", {}, g.scim_mapping_id ? el("span", { class: "muted" }, "Gerenciado por SCIM") : el("button", { class: "danger", type: "button", onclick: async () => {
+          await when(api("DELETE", base + "/" + g.user_id + "/" + g.role));
+          go("#/w/" + workspace + "/r/" + repository.repository_id + "/grants");
+        } }, "Revogar")))),
+      more: data.has_more,
+      cursor: data.next_cursor,
+    };
+  });
+  try {
+    await listing.load();
+  } catch (error) {
+    return el("div", { class: "panel muted" }, error.status === 403 ? "Só owners e administradores do workspace gerenciam acesso." : error.message);
+  }
   const people = members.members.map((m) => m.user_id);
   const label = (id) => (names[id] || id);
   const who = el("select", { name: "user", id: "user" }, people.map((id) => el("option", { value: id }, label(id))));
-  return el("div", {}, el("div", { class: "panel" }, table(["Quem", "Papel", "Desde", ""], rows)),
+  return el("div", {}, el("div", { class: "panel" }, listing.node),
     el("div", { class: "panel" }, el("h2", {}, "Conceder"), form("Conceder", [el("div", { class: "row" }, el("div", {}, field("Membro", who)), el("div", {}, field("Papel", select("role", ["reader", "publisher"], "reader"))))], async (form) => {
       await when(api("PUT", base + "/" + form.get("user") + "/" + form.get("role")));
       go("#/w/" + workspace + "/r/" + repository.repository_id + "/grants");

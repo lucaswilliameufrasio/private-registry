@@ -35,7 +35,7 @@ func exercisePubWriteTokenMigration(t *testing.T, ctx context.Context, db *sql.D
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := preHexMigrationFS(t, "sql/sqlite/000001_installation.sql", string(first)).(fstest.MapFS)
+	old := migrationFS(t, "sql/sqlite/000001_installation.sql", string(first)).(fstest.MapFS)
 	delete(old, "sql/sqlite/000035_pub_write_tokens.sql")
 	delete(old, "sql/postgres/000035_pub_write_tokens.sql")
 	delete(old, "sql/sqlite/000036_pub_reservations.sql")
@@ -61,13 +61,23 @@ func exercisePubWriteTokenMigration(t *testing.T, ctx context.Context, db *sql.D
 	delete(old, "sql/sqlite/000046_email_delivery.sql")
 	delete(old, "sql/postgres/000046_email_delivery.sql")
 	delete(old, "sql/sqlite/000047_email_failures.sql")
+	delete(old, "sql/sqlite/000048_job_dead_letter_code.sql")
 	delete(old, "sql/postgres/000047_email_failures.sql")
+	delete(old, "sql/postgres/000048_job_dead_letter_code.sql")
+	delete(old, "sql/sqlite/000049_hex_repository.sql")
+	delete(old, "sql/postgres/000049_hex_repository.sql")
+	delete(old, "sql/sqlite/000050_scim.sql")
+	delete(old, "sql/postgres/000050_scim.sql")
+	delete(old, "sql/sqlite/000051_object_operation_runs.sql")
+	delete(old, "sql/postgres/000051_object_operation_runs.sql")
+	delete(old, "sql/sqlite/000052_oci_referrers.sql")
+	delete(old, "sql/postgres/000052_oci_referrers.sql")
 	if report, err := migrateWithFS(ctx, db, cfg, old); err != nil || report.CurrentVersion != 34 {
 		t.Fatalf("prepare v34 fixture: %+v err=%v", report, err)
 	}
 	if !fail {
 		report, err := Migrate(ctx, db, cfg)
-		if err != nil || !appliedMigrationRange(report, 35) {
+		if err != nil || report.CurrentVersion != 52 || len(report.AppliedVersions) != 18 || report.AppliedVersions[0] != 35 || report.AppliedVersions[1] != 36 || report.AppliedVersions[2] != 37 || report.AppliedVersions[3] != 38 || report.AppliedVersions[4] != 39 || report.AppliedVersions[5] != 40 || report.AppliedVersions[6] != 41 || report.AppliedVersions[7] != 42 || report.AppliedVersions[8] != 43 || report.AppliedVersions[9] != 44 || report.AppliedVersions[10] != 45 || report.AppliedVersions[11] != 46 || report.AppliedVersions[12] != 47 || report.AppliedVersions[13] != 48 || report.AppliedVersions[14] != 49 || report.AppliedVersions[15] != 50 || report.AppliedVersions[16] != 51 || report.AppliedVersions[17] != 52 {
 			t.Fatalf("v35 upgrade failed: %+v err=%v", report, err)
 		}
 		if err := VerifyCurrent(ctx, db, cfg.DatabaseDriver, report.InstallationID); err != nil {
@@ -96,7 +106,14 @@ func exercisePubWriteTokenMigration(t *testing.T, ctx context.Context, db *sql.D
 	if err := db.QueryRowContext(ctx, query).Scan(&count); err != nil || count != 0 {
 		t.Fatalf("failed Pub credential migration left table: count=%d err=%v", count, err)
 	}
-	if _, err := Migrate(ctx, db, cfg); err == nil || !strings.Contains(err.Error(), "checksum") {
-		t.Fatalf("changed Pub credential migration source was not rejected: %v", err)
+	upgraded, err := Migrate(ctx, db, cfg)
+	if err != nil {
+		t.Fatalf("repaired pending migration was not accepted: %v", err)
+	}
+	if upgraded.CurrentVersion != 52 {
+		t.Fatalf("repaired pending migration left schema at %d", upgraded.CurrentVersion)
+	}
+	if err := VerifyCurrent(ctx, db, cfg.DatabaseDriver, upgraded.InstallationID); err != nil {
+		t.Fatalf("verify schema after a repaired pending migration: %v", err)
 	}
 }

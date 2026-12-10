@@ -147,6 +147,14 @@ func validateManifestDependencies(manifest, metadata []byte, currentIndex, defau
 		return nil
 	}
 	collectTables := func(table map[string]any, target string) error {
+		// Cargo still recognizes the legacy underscore spellings. They are not
+		// part of the normalized manifest this registry accepts, and silently
+		// ignoring them would let the manifest and the projected index disagree.
+		for _, legacy := range []string{"dev_dependencies", "build_dependencies"} {
+			if _, found := table[legacy]; found {
+				return errors.New("Cargo manifest uses an unsupported dependency table")
+			}
+		}
 		for _, item := range []struct{ key, kind string }{{"dependencies", "normal"}, {"dev-dependencies", "dev"}, {"build-dependencies", "build"}} {
 			if err := collect(table, item.key, item.kind, target); err != nil {
 				return err

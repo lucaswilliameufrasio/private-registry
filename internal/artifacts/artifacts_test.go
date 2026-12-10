@@ -524,6 +524,128 @@ func TestGenericArtifactRejectsIncompleteAndExpiredUploads(t *testing.T) {
 	}
 }
 
+func TestGenericArtifactPublishRequiresEveryDeclaredPath(t *testing.T) {
+	fixture := newArtifactFixture(t)
+	ctx := context.Background()
+	publisherID := fixture.userIDs["publisher"]
+
+	complete := startFixtureUpload(t, fixture, publisherID, "declared", "v1", "one.bin", []byte("one"))
+	if _, err := fixture.service.ReceiveUpload(ctx, publisherID, fixture.workspaceID, fixture.repositoryID,
+		complete.ID, bytes.NewReader([]byte("one"))); err != nil {
+		t.Fatal("receive complete upload:", err)
+	}
+	abandoned := startFixtureUpload(t, fixture, publisherID, "declared", "v1", "two.bin", []byte("two"))
+	if _, err := fixture.db.ExecContext(ctx,
+		"UPDATE registry_generic_upload_sessions SET expires_at = ? WHERE upload_session_id = ?",
+		time.Now().UTC().Add(-time.Minute).Format(time.RFC3339Nano), abandoned.ID); err != nil {
+		t.Fatal("expire upload session:", err)
+	}
+	if _, err := fixture.service.Publish(ctx, publisherID, fixture.workspaceID, fixture.repositoryID,
+		complete.ArtifactVersionID); !errors.Is(err, ErrVersionIncomplete) {
+		t.Fatalf("publish with expired declared path error = %v; want ErrVersionIncomplete", err)
+	}
+
+	retry := startFixtureUpload(t, fixture, publisherID, "declared", "v1", "two.bin", []byte("two"))
+	if retry.ArtifactVersionID != complete.ArtifactVersionID {
+		t.Fatalf("retry version = %s; want %s", retry.ArtifactVersionID, complete.ArtifactVersionID)
+	}
+	if _, err := fixture.service.Publish(ctx, publisherID, fixture.workspaceID, fixture.repositoryID,
+		complete.ArtifactVersionID); !errors.Is(err, ErrVersionIncomplete) {
+		t.Fatalf("publish with retried but unreceived path error = %v; want ErrVersionIncomplete", err)
+	}
+	if _, err := fixture.service.ReceiveUpload(ctx, publisherID, fixture.workspaceID, fixture.repositoryID,
+		retry.ID, bytes.NewReader([]byte("two"))); err != nil {
+		t.Fatal("receive retried upload:", err)
+	}
+	version, err := fixture.service.Publish(ctx, publisherID, fixture.workspaceID, fixture.repositoryID, complete.ArtifactVersionID)
+	if err != nil {
+		t.Fatal("publish after declared paths complete:", err)
+	}
+	if len(version.Files) != 2 {
+		t.Fatalf("published files = %d; want 2", len(version.Files))
+	}
+}
+
+func TestRecoveryInvalidatedPathCanBeResentAndPublished(t *testing.T) {
+	fixture := newArtifactFixture(t)
+	ctx := context.Background()
+	publisherID := fixture.userIDs["publisher"]
+	payload := []byte("recovered bytes")
+
+	original := startFixtureUpload(t, fixture, publisherID, "recovered", "v1", "data.bin", payload)
+	if _, err := fixture.service.ReceiveUpload(ctx, publisherID, fixture.workspaceID, fixture.repositoryID,
+		original.ID, bytes.NewReader(payload)); err != nil {
+		t.Fatal("receive original upload:", err)
+	}
+	// This is the state isolated recovery leaves behind for an uploaded
+	// receipt: the object and digest remain, but publishing is refused.
+	if _, err := fixture.db.ExecContext(ctx, `UPDATE registry_generic_upload_sessions SET recovery_invalidated = 1 WHERE upload_session_id = ?`, original.ID); err != nil {
+		t.Fatal("invalidate recovered upload:", err)
+	}
+	if _, err := fixture.service.Publish(ctx, publisherID, fixture.workspaceID, fixture.repositoryID,
+		original.ArtifactVersionID); !errors.Is(err, ErrVersionIncomplete) {
+		t.Fatalf("publish after recovery invalidation error = %v; want ErrVersionIncomplete", err)
+	}
+
+	replacement := startFixtureUpload(t, fixture, publisherID, "recovered", "v1", "data.bin", payload)
+	if replacement.ArtifactVersionID != original.ArtifactVersionID {
+		t.Fatalf("replacement version = %s; want %s", replacement.ArtifactVersionID, original.ArtifactVersionID)
+	}
+	if _, err := fixture.service.ReceiveUpload(ctx, publisherID, fixture.workspaceID, fixture.repositoryID,
+		replacement.ID, bytes.NewReader(payload)); err != nil {
+		t.Fatal("receive replacement upload:", err)
+	}
+	var originalStatus string
+	if err := fixture.db.QueryRowContext(ctx, `SELECT status FROM registry_generic_upload_sessions WHERE upload_session_id = ?`, original.ID).Scan(&originalStatus); err != nil {
+		t.Fatal("read superseded upload:", err)
+	}
+	if originalStatus != "rejected" {
+		t.Fatalf("superseded receipt status = %q; want rejected", originalStatus)
+	}
+	published, err := fixture.service.Publish(ctx, publisherID, fixture.workspaceID, fixture.repositoryID, original.ArtifactVersionID)
+	if err != nil {
+		t.Fatalf("publish after re-sending the invalidated path: %v", err)
+	}
+	if len(published.Files) != 1 || published.Files[0].SHA256 != replacement.ExpectedSHA256 {
+		t.Fatalf("published files = %+v; want the replacement receipt only", published.Files)
+	}
+}
+
+func TestGenericArtifactCancelsAbandonedDeclaration(t *testing.T) {
+	fixture := newArtifactFixture(t)
+	ctx := context.Background()
+	publisherID := fixture.userIDs["publisher"]
+
+	complete := startFixtureUpload(t, fixture, publisherID, "cancelled", "v1", "kept.bin", []byte("kept"))
+	if _, err := fixture.service.ReceiveUpload(ctx, publisherID, fixture.workspaceID, fixture.repositoryID,
+		complete.ID, bytes.NewReader([]byte("kept"))); err != nil {
+		t.Fatal("receive complete upload:", err)
+	}
+	wrong := startFixtureUpload(t, fixture, publisherID, "cancelled", "v1", "wrong-path.bin", []byte("wrong"))
+	if _, err := fixture.db.ExecContext(ctx,
+		"UPDATE registry_generic_upload_sessions SET expires_at = ? WHERE upload_session_id = ?",
+		time.Now().UTC().Add(-time.Minute).Format(time.RFC3339Nano), wrong.ID); err != nil {
+		t.Fatal("expire upload session:", err)
+	}
+	if _, err := fixture.service.Publish(ctx, publisherID, fixture.workspaceID, fixture.repositoryID,
+		complete.ArtifactVersionID); !errors.Is(err, ErrVersionIncomplete) {
+		t.Fatalf("publish with abandoned declaration error = %v; want ErrVersionIncomplete", err)
+	}
+	if err := fixture.service.CancelUpload(ctx, publisherID, fixture.workspaceID, fixture.repositoryID, wrong.ID); err != nil {
+		t.Fatalf("cancel abandoned declaration: %v", err)
+	}
+	version, err := fixture.service.Publish(ctx, publisherID, fixture.workspaceID, fixture.repositoryID, complete.ArtifactVersionID)
+	if err != nil {
+		t.Fatal("publish after cancelling the abandoned declaration:", err)
+	}
+	if len(version.Files) != 1 || version.Files[0].Path != "kept.bin" {
+		t.Fatalf("published files = %+v; want only kept.bin", version.Files)
+	}
+	if err := fixture.service.CancelUpload(ctx, publisherID, fixture.workspaceID, fixture.repositoryID, wrong.ID); !errors.Is(err, ErrUploadNotFound) {
+		t.Fatalf("cancelled declaration still present: %v", err)
+	}
+}
+
 func TestGenericArtifactPublishesZeroByteFile(t *testing.T) {
 	fixture := newArtifactFixture(t)
 	ctx := context.Background()
@@ -557,6 +679,7 @@ func TestGenericArtifactPublishesZeroByteFile(t *testing.T) {
 
 type artifactFixture struct {
 	db                *sql.DB
+	dsn               string
 	service           *Service
 	storage           *countingStorage
 	repositoryService *repositories.Service
@@ -641,6 +764,7 @@ func newArtifactFixture(t *testing.T) artifactFixture {
 
 	fixture := artifactFixture{
 		db:           db,
+		dsn:          dbConfig.DatabaseDSN,
 		userIDs:      make(map[string]string),
 		workspaceID:  uuid.NewString(),
 		repositoryID: uuid.NewString(),

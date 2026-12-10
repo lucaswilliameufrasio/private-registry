@@ -106,7 +106,7 @@ func TestSQLiteS3CollectionReservation(t *testing.T) {
 			return context.DeadlineExceeded
 		},
 	}
-	if err := apply(store); !errors.Is(err, context.DeadlineExceeded) || deletes != 1 {
+	if err := apply(store); err == nil || !strings.Contains(err.Error(), "could not be deleted") || deletes != 2 {
 		t.Fatalf("inconclusive result: %v (DELETEs: %d)", err, deletes)
 	}
 	_, loggedID, found := strings.Cut(logs.String(), "run_id=")
@@ -144,7 +144,7 @@ func TestSQLiteS3CollectionReservation(t *testing.T) {
 		deletes++
 		return nil
 	}
-	if err := apply(store); err != nil || deletes != 3 {
+	if err := apply(store); err != nil || deletes != 4 {
 		t.Fatalf("retry after confirmation: %v (DELETEs: %d)", err, deletes)
 	}
 	if err := recoverRun(id); !errors.Is(err, objectmaint.ErrLocalRunMismatch) {

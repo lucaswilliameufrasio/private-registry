@@ -290,6 +290,80 @@ func TestFileSystemRejectsSymlinkedObjectDirectory(t *testing.T) {
 	}
 }
 
+func TestFileSystemAcceptsSymlinkedRoot(t *testing.T) {
+	parent := t.TempDir()
+	target := filepath.Join(parent, "real-object-store")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatal("create real object store:", err)
+	}
+	link := filepath.Join(parent, "object-store")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal("link object store:", err)
+	}
+
+	store, err := NewFileSystem(link)
+	if err != nil {
+		t.Fatalf("symlinked root rejected: %v", err)
+	}
+	payload := []byte("private bytes behind a symlinked root")
+	object, err := store.Put(context.Background(), uuid.NewString(), bytes.NewReader(payload), 128)
+	if err != nil {
+		t.Fatal("put through symlinked root:", err)
+	}
+	reader, _, err := store.Open(context.Background(), object.Key)
+	if err != nil {
+		t.Fatal("open through symlinked root:", err)
+	}
+	opened, err := io.ReadAll(reader)
+	if closeErr := reader.Close(); closeErr != nil {
+		t.Fatal("close object:", closeErr)
+	}
+	if err != nil || !bytes.Equal(opened, payload) {
+		t.Fatalf("opened = %q / %v; want %q", opened, err, payload)
+	}
+	if _, err := os.Stat(filepath.Join(target, "objects", "workspaces", object.Key.WorkspaceID)); err != nil {
+		t.Fatalf("object was not stored under the link target: %v", err)
+	}
+}
+
+func TestFileSystemRejectsUnsafeSymlinkedRoot(t *testing.T) {
+	parent := t.TempDir()
+	insecure := filepath.Join(parent, "insecure-object-store")
+	if err := os.Mkdir(insecure, 0o700); err != nil {
+		t.Fatal("create insecure object store:", err)
+	}
+	if err := os.Chmod(insecure, 0o755); err != nil {
+		t.Fatal("open object store permissions:", err)
+	}
+	insecureLink := filepath.Join(parent, "insecure-link")
+	if err := os.Symlink(insecure, insecureLink); err != nil {
+		t.Fatal("link insecure object store:", err)
+	}
+	if _, err := NewFileSystem(insecureLink); !errors.Is(err, ErrObjectPermissions) {
+		t.Fatalf("insecure symlinked root error = %v; want ErrObjectPermissions", err)
+	}
+
+	file := filepath.Join(parent, "not-a-directory")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal("create file:", err)
+	}
+	fileLink := filepath.Join(parent, "file-link")
+	if err := os.Symlink(file, fileLink); err != nil {
+		t.Fatal("link file:", err)
+	}
+	if _, err := NewFileSystem(fileLink); err == nil {
+		t.Fatal("symlink to a regular file accepted as the root")
+	}
+
+	brokenLink := filepath.Join(parent, "broken-link")
+	if err := os.Symlink(filepath.Join(parent, "missing-target"), brokenLink); err != nil {
+		t.Fatal("link missing target:", err)
+	}
+	if _, err := NewFileSystem(brokenLink); err == nil {
+		t.Fatal("symlink to a missing target accepted as the root")
+	}
+}
+
 func newTestFileSystem(t *testing.T) *FileSystem {
 	t.Helper()
 	store, err := NewFileSystem(filepath.Join(t.TempDir(), "objects"))

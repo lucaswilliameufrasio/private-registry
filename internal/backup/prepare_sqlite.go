@@ -156,6 +156,13 @@ func prepareSQLiteRecovery(ctx context.Context, snapshot io.Reader, maxSnapshotB
 	if err := VerifySQLiteIntegrity(ctx, db); err != nil {
 		return result, err
 	}
+	// A backup can predate this binary. The isolated copy is authenticated by
+	// the signed snapshot context, so apply the embedded forward-only chain
+	// before the credential gate requires the current schema version. A backup
+	// newer than this binary still fails migration metadata validation.
+	if _, err := migrations.Migrate(ctx, db, cfg); err != nil {
+		return result, errors.New("isolated SQLite recovery schema could not be upgraded")
+	}
 	if err := migrations.VerifyCurrent(ctx, db, config.SQLite, trusted.InstallationID); err != nil {
 		return result, err
 	}

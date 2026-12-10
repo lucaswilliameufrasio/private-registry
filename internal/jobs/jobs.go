@@ -24,6 +24,9 @@ var (
 type Queue struct {
 	db     *sql.DB
 	driver config.DatabaseDriver
+	// clock, when set, supplies the instant used after the coordination lock
+	// is acquired. Callers' instants remain authoritative without it.
+	clock func() time.Time
 }
 
 type Job struct {
@@ -42,6 +45,34 @@ func New(db *sql.DB, driver config.DatabaseDriver) (*Queue, error) {
 		return nil, ErrUnavailable
 	}
 	return &Queue{db: db, driver: driver}, nil
+}
+
+// NewWithClock builds a queue that reads the current instant after acquiring
+// the coordination lock, so a claim or completion does not act on a time that
+// was observed while waiting for another writer.
+func NewWithClock(db *sql.DB, driver config.DatabaseDriver, clock func() time.Time) (*Queue, error) {
+	if clock == nil {
+		return nil, ErrUnavailable
+	}
+	queue, err := New(db, driver)
+	if err != nil {
+		return nil, err
+	}
+	queue.clock = clock
+	return queue, nil
+}
+
+// currentTime refreshes an observed instant from the injected clock. Without a
+// clock the caller's deterministic instant is kept, as the queue's public
+// methods already require it.
+func (q *Queue) currentTime(observed time.Time) time.Time {
+	if q == nil || q.clock == nil {
+		return observed
+	}
+	if now := q.clock().UTC(); !now.IsZero() {
+		return now
+	}
+	return observed
 }
 
 // Status returns only the lifecycle state, without exposing a job payload.
@@ -158,8 +189,14 @@ func (q *Queue) EnqueueTx(ctx context.Context, tx *sql.Tx, key, kind, payload st
 }
 
 // Abandon ends an owned claim as dead without further attempts, for failures
-// that retrying cannot fix.
-func (q *Queue) Abandon(ctx context.Context, id, token string, now time.Time) error {
+// that retrying cannot fix. The optional failureCode is stored with the dead
+// status in the same transaction, so a crash cannot leave a dead job without a
+// reason.
+func (q *Queue) Abandon(ctx context.Context, id, token string, now time.Time, failureCode ...string) error {
+	code, err := normalizeFailureCode(failureCode)
+	if err != nil {
+		return err
+	}
 	if _, err := uuid.Parse(id); err != nil || now.IsZero() {
 		return ErrInvalid
 	}
@@ -167,8 +204,9 @@ func (q *Queue) Abandon(ctx context.Context, id, token string, now time.Time) er
 		return ErrInvalid
 	}
 	return q.transaction(ctx, func(tx *sql.Tx) error {
-		query := `UPDATE registry_jobs SET status = 'dead', lease_token = NULL, lease_until_ms = NULL, last_failure_code = 'operation_failed', revision = revision + 1, updated_at_ms = ` + q.bind(1) + ` WHERE job_id = ` + q.bind(2) + ` AND status = 'running' AND lease_token = ` + q.bind(3) + ` AND lease_until_ms > ` + q.bind(4)
-		result, err := tx.ExecContext(ctx, query, now.UnixMilli(), id, token, now.UnixMilli())
+		now = q.currentTime(now)
+		query := `UPDATE registry_jobs SET status = 'dead', lease_token = NULL, lease_until_ms = NULL, last_failure_code = 'operation_failed', dead_letter_code = ` + q.bind(1) + `, revision = revision + 1, updated_at_ms = ` + q.bind(2) + ` WHERE job_id = ` + q.bind(3) + ` AND status = 'running' AND lease_token = ` + q.bind(4) + ` AND lease_until_ms > ` + q.bind(5)
+		result, err := tx.ExecContext(ctx, query, code, now.UnixMilli(), id, token, now.UnixMilli())
 		if err != nil {
 			return errors.New("job could not be abandoned")
 		}
@@ -181,6 +219,22 @@ func (q *Queue) Abandon(ctx context.Context, id, token string, now time.Time) er
 	})
 }
 
+// normalizeFailureCode accepts at most one bounded code; an absent code keeps
+// the historical generic failure label.
+func normalizeFailureCode(values []string) (string, error) {
+	if len(values) > 1 {
+		return "", ErrInvalid
+	}
+	if len(values) == 0 {
+		return "operation_failed", nil
+	}
+	code := values[0]
+	if code == "" || strings.TrimSpace(code) != code || strings.ContainsAny(code, " \t\r\n") || len(code) > 80 {
+		return "", ErrInvalid
+	}
+	return code, nil
+}
+
 // Claim serializes selection and grants a fresh fencing token. Expired claims
 // can be reclaimed; a claim always consumes one attempt.
 func (q *Queue) Claim(ctx context.Context, kind string, now time.Time, duration time.Duration) (Job, error) {
@@ -190,6 +244,7 @@ func (q *Queue) Claim(ctx context.Context, kind string, now time.Time, duration 
 	var job Job
 	found := false
 	err := q.transaction(ctx, func(tx *sql.Tx) error {
+		now = q.currentTime(now)
 		// Limit cleanup per call so many exhausted leases cannot monopolize the lock.
 		for i := 0; i < 32; i++ {
 			query := `SELECT job_id, idempotency_key, kind, payload, attempts, max_attempts FROM registry_jobs
@@ -203,7 +258,7 @@ func (q *Queue) Claim(ctx context.Context, kind string, now time.Time, duration 
 				return errors.New("ready job could not be read")
 			}
 			if job.Attempts >= job.MaxAttempts {
-				query = `UPDATE registry_jobs SET status = 'dead', lease_token = NULL, lease_until_ms = NULL, last_failure_code = 'lease_expired', revision = revision + 1, updated_at_ms = ` + q.bind(1) + ` WHERE job_id = ` + q.bind(2)
+				query = `UPDATE registry_jobs SET status = 'dead', lease_token = NULL, lease_until_ms = NULL, last_failure_code = 'lease_expired', dead_letter_code = 'lease_expired', revision = revision + 1, updated_at_ms = ` + q.bind(1) + ` WHERE job_id = ` + q.bind(2)
 				if _, err := tx.ExecContext(ctx, query, now.UnixMilli(), job.ID); err != nil {
 					return errors.New("exhausted job could not be recorded")
 				}
@@ -236,7 +291,13 @@ func (q *Queue) Claim(ctx context.Context, kind string, now time.Time, duration 
 
 // Finish transitions an owned, unexpired claim to success, retry, or dead.
 // next is required for retries; the caller supplies the bounded backoff policy.
-func (q *Queue) Finish(ctx context.Context, id, token string, success bool, now, next time.Time) error {
+// The optional failureCode is persisted with a retry or dead transition in the
+// same statement, so dead-letter state and its reason cannot diverge.
+func (q *Queue) Finish(ctx context.Context, id, token string, success bool, now, next time.Time, failureCode ...string) error {
+	code, err := normalizeFailureCode(failureCode)
+	if err != nil {
+		return err
+	}
 	if _, err := uuid.Parse(id); err != nil || now.IsZero() {
 		return ErrInvalid
 	}
@@ -244,6 +305,10 @@ func (q *Queue) Finish(ctx context.Context, id, token string, success bool, now,
 		return ErrInvalid
 	}
 	return q.transaction(ctx, func(tx *sql.Tx) error {
+		now = q.currentTime(now)
+		if !success && next.Before(now) {
+			next = now
+		}
 		var attempts, maxAttempts int
 		query := `SELECT attempts, max_attempts FROM registry_jobs WHERE job_id = ` + q.bind(1) + ` AND status = 'running' AND lease_token = ` + q.bind(2) + ` AND lease_until_ms > ` + q.bind(3)
 		if err := tx.QueryRowContext(ctx, query, id, token, now.UnixMilli()).Scan(&attempts, &maxAttempts); errors.Is(err, sql.ErrNoRows) {
@@ -253,17 +318,19 @@ func (q *Queue) Finish(ctx context.Context, id, token string, success bool, now,
 		}
 		status := "succeeded"
 		available := now.UnixMilli()
-		var failureCode any
+		var failureCodeValue any
+		var deadLetterCode any
 		if !success {
-			failureCode = "operation_failed"
+			failureCodeValue = "operation_failed"
 			status = "pending"
 			available = next.UnixMilli()
 			if attempts >= maxAttempts {
 				status = "dead"
+				deadLetterCode = code
 			}
 		}
-		query = `UPDATE registry_jobs SET status = ` + q.bind(1) + `, available_at_ms = ` + q.bind(2) + `, lease_token = NULL, lease_until_ms = NULL, last_failure_code = ` + q.bind(3) + `, revision = revision + 1, updated_at_ms = ` + q.bind(4) + ` WHERE job_id = ` + q.bind(5)
-		if _, err := tx.ExecContext(ctx, query, status, available, failureCode, now.UnixMilli(), id); err != nil {
+		query = `UPDATE registry_jobs SET status = ` + q.bind(1) + `, available_at_ms = ` + q.bind(2) + `, lease_token = NULL, lease_until_ms = NULL, last_failure_code = ` + q.bind(3) + `, dead_letter_code = ` + q.bind(4) + `, revision = revision + 1, updated_at_ms = ` + q.bind(5) + ` WHERE job_id = ` + q.bind(6)
+		if _, err := tx.ExecContext(ctx, query, status, available, failureCodeValue, deadLetterCode, now.UnixMilli(), id); err != nil {
 			return errors.New("job completion could not be recorded")
 		}
 		return nil
@@ -281,6 +348,10 @@ func (q *Queue) Reschedule(ctx context.Context, id, token string, now, next time
 		return ErrInvalid
 	}
 	return q.transaction(ctx, func(tx *sql.Tx) error {
+		now = q.currentTime(now)
+		if !next.After(now) {
+			return ErrInvalid
+		}
 		query := `UPDATE registry_jobs SET status = 'pending', attempts = 0, available_at_ms = ` + q.bind(1) +
 			`, lease_token = NULL, lease_until_ms = NULL, last_failure_code = NULL, revision = revision + 1, updated_at_ms = ` + q.bind(2) +
 			` WHERE job_id = ` + q.bind(3) + ` AND status = 'running' AND lease_token = ` + q.bind(4) + ` AND lease_until_ms > ` + q.bind(5)
@@ -308,6 +379,7 @@ func (q *Queue) Heartbeat(ctx context.Context, id, token string, now time.Time, 
 		return ErrInvalid
 	}
 	return q.transaction(ctx, func(tx *sql.Tx) error {
+		now = q.currentTime(now)
 		var leaseUntil int64
 		query := `SELECT lease_until_ms FROM registry_jobs WHERE job_id = ` + q.bind(1) + ` AND status = 'running' AND lease_token = ` + q.bind(2) + ` AND lease_until_ms > ` + q.bind(3)
 		if err := tx.QueryRowContext(ctx, query, id, token, now.UnixMilli()).Scan(&leaseUntil); errors.Is(err, sql.ErrNoRows) {

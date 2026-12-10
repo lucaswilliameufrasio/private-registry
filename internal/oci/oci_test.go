@@ -477,9 +477,26 @@ func exerciseOCIReview(t *testing.T, ctx context.Context, db *sql.DB, driver con
 	if _, err := service.StatBlob(ctx, repository.ID, layerDigest); err != nil {
 		t.Fatalf("publisher existence probe: %v", err)
 	}
+	// Collection must keep the blobs a pending review needs; its document is
+	// not a manifest, so it has no recorded references.
+	if removed, err := service.CollectUnreferencedBlobs(ctx, time.Now().Add(48*time.Hour), time.Hour); err != nil || removed != 0 {
+		t.Fatalf("collection while a review is pending: removed=%d err=%v", removed, err)
+	}
+	if _, err := service.StatBlob(ctx, repository.ID, layerDigest); err != nil {
+		t.Fatalf("pending review blob was collected: %v", err)
+	}
 	reviews, err := service.ListReviews(ctx, reviewer.String(), workspace.ID, repository.ID)
 	if err != nil || len(reviews) != 1 || reviews[0].Tag != "v1" || reviews[0].Image != "app" || reviews[0].SubmittedBy != owner {
 		t.Fatalf("pending reviews: %+v %v", reviews, err)
+	}
+	if page, more, err := service.ListReviewsPage(ctx, reviewer.String(), workspace.ID, repository.ID, "", 1); err != nil || len(page) != 1 || more || page[0].ID != reviews[0].ID {
+		t.Fatalf("paged reviews: %+v more=%t err=%v", page, more, err)
+	}
+	if _, _, err := service.ListReviewsPage(ctx, reviewer.String(), workspace.ID, repository.ID, "not-a-uuid", 1); !errors.Is(err, oci.ErrReviewCursor) {
+		t.Fatalf("invalid review cursor = %v; want ErrReviewCursor", err)
+	}
+	if _, _, err := service.ListReviewsPage(ctx, reviewer.String(), workspace.ID, repository.ID, "", 201); !errors.Is(err, oci.ErrReviewCursor) {
+		t.Fatalf("oversized review page = %v; want ErrReviewCursor", err)
 	}
 	if submitted, err := service.ReviewManifest(ctx, reviewer.String(), workspace.ID, repository.ID, reviews[0].ID); err != nil || !bytes.Equal(submitted.Content, manifest) {
 		t.Fatalf("review manifest: %v", err)

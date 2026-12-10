@@ -118,6 +118,10 @@ func sqliteDSN(path string, replicated bool) (string, error) {
 	query.Add("_pragma", "journal_mode(WAL)")
 	query.Add("_pragma", "foreign_keys(ON)")
 	query.Add("_pragma", "synchronous(FULL)")
+	// REPLACE deletes the conflicting row. Without recursive triggers that
+	// delete bypasses the immutability triggers on the catalogs, so a version
+	// could be replaced through INSERT OR REPLACE.
+	query.Add("_pragma", "recursive_triggers(ON)")
 	busyTimeout := "busy_timeout(5000)"
 	if replicated {
 		busyTimeout = "busy_timeout(30000)"

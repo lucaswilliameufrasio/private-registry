@@ -53,7 +53,11 @@ func (s *ReservationService) StartNativeUpload(ctx context.Context, bearer, work
 			return repositories.ErrPubWriteTokenUnavailable
 		}
 		now := time.Now().UTC().Truncate(time.Millisecond)
-		query := `SELECT COUNT(*) FROM registry_pub_native_uploads WHERE token_id = ` + s.bind(1) + ` AND reservation_id IS NULL AND recovery_invalidated = 0 AND expires_at_ms > ` + s.bind(2)
+		// Bound sessions count while their reservation can still publish.
+		// Sessions bound to a published, expired or cancelled reservation no
+		// longer hold capacity, or a long run of successful publications would
+		// eventually block new ones until the sessions expired.
+		query := `SELECT COUNT(*) FROM registry_pub_native_uploads u WHERE u.token_id = ` + s.bind(1) + ` AND u.recovery_invalidated = 0 AND u.expires_at_ms > ` + s.bind(2) + ` AND (u.reservation_id IS NULL OR EXISTS (SELECT 1 FROM registry_pub_reservations r WHERE r.reservation_id = u.reservation_id AND r.status IN ('reserved', 'uploading', 'uploaded') AND r.recovery_invalidated = 0 AND NOT EXISTS (SELECT 1 FROM registry_pub_publications p WHERE p.reservation_id = r.reservation_id)))`
 		var count int
 		if err := tx.QueryRowContext(ctx, query, tokenID, now.UnixMilli()).Scan(&count); err != nil {
 			return errors.New("Pub native upload capacity could not be checked")

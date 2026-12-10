@@ -87,7 +87,7 @@ func (h *authHTTP) muiraLinkStart(response http.ResponseWriter, request *http.Re
 	if !requireRecentMFA(response, session) {
 		return
 	}
-	start, err := h.service.BeginMuiraLink(request.Context(), session.UserID)
+	start, err := h.service.BeginMuiraLink(request.Context(), session.UserID, session.ID)
 	if err != nil {
 		writeMuiraError(response, err)
 		return
@@ -134,6 +134,14 @@ func (h *authHTTP) muiraCallback(response http.ResponseWriter, request *http.Req
 	}
 	completion, err := h.service.CompleteMuira(request.Context(), sealedState, query.Get("state"), query.Get("code"), bearerToken)
 	if err != nil {
+		if errors.Is(err, auth.ErrPasskeyRequired) {
+			if browserNavigation(request) {
+				redirectToInterface(response, "/#/login?error=PASSKEY_REQUIRED")
+				return
+			}
+			writeServiceError(response, err)
+			return
+		}
 		if browserNavigation(request) {
 			redirectToInterface(response, "/#/login?error=muira")
 			return

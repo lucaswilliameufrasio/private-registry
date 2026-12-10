@@ -66,7 +66,9 @@ func masterKeyFilesSupported() bool {
 }
 
 func readMasterKeyFile(path string) ([]byte, error) {
-	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
+	// O_NONBLOCK fails immediately on a FIFO without a writer; regular files are
+	// unaffected and the fstat check still rejects non-regular descriptors.
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, ErrInvalidMasterKeyFile
 	}

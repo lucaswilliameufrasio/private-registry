@@ -8,7 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestMasterKeyFileAndAuthenticatedEncryption(t *testing.T) {
@@ -194,6 +196,24 @@ func TestLoadMasterKeyFileRejectsUnsafeFileTypesAndPermissions(t *testing.T) {
 	}
 	if _, err := LoadMasterKeyFile(keyPath, dataDir); !errors.Is(err, ErrInvalidMasterKeyFile) {
 		t.Fatalf("expected symlink key file to be rejected, got %v", err)
+	}
+
+	fifoPath := filepath.Join(keyDir, "secret.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded := make(chan error, 1)
+	go func() {
+		_, err := LoadMasterKeyFile(fifoPath, dataDir)
+		loaded <- err
+	}()
+	select {
+	case err := <-loaded:
+		if !errors.Is(err, ErrInvalidMasterKeyFile) {
+			t.Fatalf("expected FIFO key file to be rejected, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("opening a FIFO secret without a writer blocked startup")
 	}
 }
 

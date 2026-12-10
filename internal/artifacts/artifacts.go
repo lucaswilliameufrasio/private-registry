@@ -223,6 +223,12 @@ func (s *Service) StartUpload(
 			if err := s.expireOldSessions(ctx, tx, versionID, now); err != nil {
 				return err
 			}
+			// Recovery invalidates uploaded receipts but keeps their objects for
+			// reconciliation. Re-sending the same path supersedes that receipt so
+			// the publisher can complete the version again.
+			if err := s.supersedeInvalidatedPath(ctx, tx, versionID, request.Path, now); err != nil {
+				return err
+			}
 			pathExists, err := s.pathReserved(ctx, tx, versionID, request.Path)
 			if err != nil {
 				return err
@@ -448,6 +454,74 @@ func (s *Service) ReceiveUpload(
 	return session, nil
 }
 
+// CancelUpload removes an upload declaration that the publisher no longer
+// intends to deliver, for example a path declared by mistake. Publication
+// still refuses a version while a declaration is active; without this
+// subject to delivery; without this operation an expired declaration would
+// block the version permanently. Only declarations that were not successfully
+// delivered can be removed.
+func (s *Service) CancelUpload(
+	ctx context.Context,
+	actorUserID string,
+	workspaceID string,
+	repositoryID string,
+	uploadSessionID string,
+) error {
+	if s == nil || ctx == nil {
+		return errors.New("artifact upload service is unavailable")
+	}
+	actorID, err := parseID(actorUserID, repositories.ErrUnauthenticated)
+	if err != nil {
+		return repositories.ErrUnauthenticated
+	}
+	workspaceID, err = parseID(workspaceID, repositories.ErrInvalidWorkspaceID)
+	if err != nil {
+		return repositories.ErrInvalidWorkspaceID
+	}
+	repositoryID, err = parseID(repositoryID, repositories.ErrInvalidRepositoryID)
+	if err != nil {
+		return repositories.ErrInvalidRepositoryID
+	}
+	uploadSessionID, err = parseID(uploadSessionID, ErrUploadNotFound)
+	if err != nil {
+		return ErrUploadNotFound
+	}
+	return s.repositories.WithRepositoryGrantTransaction(
+		ctx, actorID, workspaceID, repositoryID, repositories.GrantPublisher,
+		func(tx *sql.Tx) error {
+			var status, createdBy string
+			query := `SELECT status, created_by FROM registry_generic_upload_sessions
+				WHERE upload_session_id = ` + bind(s.driver, 1) + `
+					AND workspace_id = ` + bind(s.driver, 2) + `
+					AND repository_id = ` + bind(s.driver, 3)
+			if err := tx.QueryRowContext(ctx, query, uploadSessionID, workspaceID, repositoryID).Scan(&status, &createdBy); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return ErrUploadNotFound
+				}
+				return errors.New("artifact upload declaration could not be read")
+			}
+			if createdBy != actorID {
+				return ErrUploadNotFound
+			}
+			switch status {
+			case "receiving", "expired", "rejected":
+			default:
+				return ErrUploadStateConflict
+			}
+			deleteQuery := `DELETE FROM registry_generic_upload_sessions
+				WHERE upload_session_id = ` + bind(s.driver, 1) + ` AND status IN ('receiving', 'expired', 'rejected')`
+			result, err := tx.ExecContext(ctx, deleteQuery, uploadSessionID)
+			if err != nil {
+				return errors.New("artifact upload declaration could not be removed")
+			}
+			if removed, err := result.RowsAffected(); err != nil || removed != 1 {
+				return ErrUploadStateConflict
+			}
+			return recordAudit(ctx, tx, s.driver, actorID, "artifact.generic.upload.cancelled", "upload_session", uploadSessionID)
+		},
+	)
+}
+
 func (s *Service) Publish(
 	ctx context.Context,
 	actorUserID string,
@@ -525,7 +599,7 @@ func (s *Service) Publish(
 				return err
 			}
 			var invalidatedUpload bool
-			query = `SELECT EXISTS (SELECT 1 FROM registry_generic_upload_sessions WHERE artifact_version_id = ` + bind(s.driver, 1) + ` AND recovery_invalidated = 1)`
+			query = `SELECT EXISTS (SELECT 1 FROM registry_generic_upload_sessions WHERE artifact_version_id = ` + bind(s.driver, 1) + ` AND status = 'uploaded' AND recovery_invalidated = 1)`
 			if err := tx.QueryRowContext(ctx, query, artifactVersionID).Scan(&invalidatedUpload); err != nil {
 				return errors.New("artifact recovery state could not be checked")
 			}
@@ -548,6 +622,19 @@ func (s *Service) Publish(
 			if activeReceiving {
 				return ErrVersionIncomplete
 			}
+			var incompleteDeclaredPaths bool
+			query = `SELECT EXISTS (
+				SELECT 1 FROM registry_generic_upload_sessions
+				WHERE artifact_version_id = ` + bind(s.driver, 1) + `
+				GROUP BY lower(path)
+				HAVING SUM(CASE WHEN status = 'uploaded' THEN 1 ELSE 0 END) = 0
+			)`
+			if err := tx.QueryRowContext(ctx, query, artifactVersionID).Scan(&incompleteDeclaredPaths); err != nil {
+				return errors.New("artifact declared upload completion state could not be checked")
+			}
+			if incompleteDeclaredPaths {
+				return ErrVersionIncomplete
+			}
 			var uploadedCount int
 			query = `SELECT count(*) FROM registry_generic_upload_sessions
 				WHERE artifact_version_id = ` + bind(s.driver, 1) + ` AND status = 'uploaded'`
@@ -564,6 +651,12 @@ func (s *Service) Publish(
 			files, err := s.loadUploadedSessions(ctx, tx, artifactVersionID)
 			if err != nil {
 				return err
+			}
+			// Revalidate the count against the receipts loaded. Expiration now
+			// shares the installation lock, but a receipt missing here would
+			// still publish a version without a declared file.
+			if len(files) != uploadedCount {
+				return ErrVersionIncomplete
 			}
 			for index := range files {
 				fileID, idErr := uuid.NewV7()
@@ -1067,6 +1160,7 @@ func (s *Service) pathReserved(ctx context.Context, tx *sql.Tx, versionID string
 		SELECT 1 FROM registry_generic_upload_sessions
 		WHERE artifact_version_id = ` + bind(s.driver, 1) + ` AND lower(path) = lower(` + bind(s.driver, 2) + `)
 			AND status IN ('receiving', 'uploading', 'uploaded', 'published')
+			AND recovery_invalidated = 0
 		UNION ALL
 		SELECT 1 FROM registry_generic_artifact_files
 		WHERE artifact_version_id = ` + bind(s.driver, 3) + ` AND lower(path) = lower(` + bind(s.driver, 4) + `)
@@ -1076,6 +1170,21 @@ func (s *Service) pathReserved(ctx context.Context, tx *sql.Tx, versionID string
 		return false, errors.New("artifact path availability could not be checked")
 	}
 	return exists, nil
+}
+
+// supersedeInvalidatedPath marks an uploaded receipt invalidated by recovery as
+// rejected for the path the publisher is declaring again. The digest is kept so
+// the old attempt remains visible, while the status leaves the active-path and
+// publication checks. A re-sent path then becomes the only deliverable file.
+func (s *Service) supersedeInvalidatedPath(ctx context.Context, tx *sql.Tx, versionID, filePath string, now time.Time) error {
+	query := `UPDATE registry_generic_upload_sessions
+		SET status = 'rejected', upload_claim_id = NULL, updated_at = ` + bind(s.driver, 1) + `
+		WHERE artifact_version_id = ` + bind(s.driver, 2) + ` AND lower(path) = lower(` + bind(s.driver, 3) + `)
+			AND status = 'uploaded' AND recovery_invalidated = 1`
+	if _, err := tx.ExecContext(ctx, query, now.Format(time.RFC3339Nano), versionID, filePath); err != nil {
+		return errors.New("invalidated artifact upload could not be replaced")
+	}
+	return nil
 }
 
 func (s *Service) claimUploadSession(

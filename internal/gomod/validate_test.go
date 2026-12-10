@@ -68,6 +68,29 @@ func TestZipDirectoryPreflightRejectsForgedCountsAndZIP64(t *testing.T) {
 	}
 }
 
+func TestZipDirectoryPreflightRejectsHiddenEndRecord(t *testing.T) {
+	path := writeArchive(t, []zipEntry{{name: "example.com/m@v1.0.0/a", data: "a"}})
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outer := bytes.Clone(data[len(data)-22:])
+	comment := append(bytes.Clone(outer), []byte("JUNK")...)
+	binary.LittleEndian.PutUint16(outer[20:22], uint16(len(comment)))
+	crafted := append(bytes.Clone(data[:len(data)-22]), outer...)
+	crafted = append(crafted, comment...)
+	if _, err := zip.NewReader(bytes.NewReader(crafted), int64(len(crafted))); err != nil {
+		t.Fatalf("archive/zip rejected crafted fixture: %v", err)
+	}
+	candidate := filepath.Join(t.TempDir(), "hidden-end.zip")
+	if err := os.WriteFile(candidate, crafted, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := preflightZipDirectory(context.Background(), candidate, int64(len(crafted)), 10); err == nil {
+		t.Fatal("ZIP with a hidden end record inside the comment was accepted")
+	}
+}
+
 func TestValidatePublicationWithBoundedZIP64Directory(t *testing.T) {
 	modulePath, version := "example.com/private/zip64", "v1.0.0"
 	mod := []byte("module " + modulePath + "\n\ngo 1.24\n")

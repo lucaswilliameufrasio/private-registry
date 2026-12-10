@@ -339,6 +339,12 @@ func TestPubReadProtocolAuthorizationAndContent(t *testing.T) {
 	if response.Code != http.StatusOK || !bytes.Equal(response.Body.Bytes(), archive.Bytes()) {
 		t.Fatalf("Pub archive response failed: %d", response.Code)
 	}
+	// The publication token resolves metadata when its holder has the reader
+	// grant, so it must fetch the archive it points to as well.
+	response = request(strings.TrimPrefix(data.Latest.ArchiveURL, authTestOrigin), writeToken.Bearer)
+	if response.Code != http.StatusOK || !bytes.Equal(response.Body.Bytes(), archive.Bytes()) {
+		t.Fatalf("Pub publisher with reader grant could not access the archive: %d", response.Code)
+	}
 	if err := fixture.repositoryService.RevokeRepositoryRole(ctx, owner, workspace.ID, repository, owner, repositories.GrantReader); err != nil {
 		t.Fatal(err)
 	}

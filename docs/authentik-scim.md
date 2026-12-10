@@ -44,13 +44,13 @@ A integração é opt-in e usa a migration **49**, depois da 48 (Hex). A 49 é f
 
 ## Evidência e limites
 
-- SQLite e PostgreSQL efêmero: a migration 49, escopo dos bearers, identidades e grupos incrementais, grants por origem, falha explícita, expiração sem snapshot, reconciliação, exceção auditada e revogação persistente foram exercitados com dados sintéticos.
+- SQLite e PostgreSQL efêmero: a migration 50, escopo dos bearers, identidades e grupos incrementais, grants por origem, falha explícita, expiração sem snapshot, reconciliação, exceção auditada e revogação persistente foram exercitados com dados sintéticos.
 - O router real exercitou PKCE/RS256 com um emissor OIDC sintético, `sub` desconhecido, nonce incorreto, login antes do primeiro snapshot, desativação com sessão vigente e acesso do administrador local. O script percorreu API Authentik sintética → TLS → reconciliador → registry/SQLite, inclusive 503 e recuperação com `active:false`. A forma do PATCH e os campos usados pelo reconciliador foram conferidos no código da imagem Authentik 2026.8.3.
 - A coleta pela API faz duas leituras concordantes; não há snapshot transacional do Authentik ou sequência causal nos eventos SCIM. A administração SCIM é via API, sem painel próprio.
 
 ### Ensaio local com Authentik real — 2026-12-05 UTC
 
-Fixture descartável do [spike](spikes/authentik-oidc-scim.md), com Authentik **2026.8.3**, PostgreSQL **18.6** e Valkey **9.0.3** fixados por digest. O provider apontou para o registry com SQLite e migration 49, em Docker rootless com rede interna, sem portas publicadas. O trânsito HTTPS teve verificação de certificado por CA local nos dois sentidos. O ensaio invocou os comandos reais do registry por um wrapper de teste na árvore de trabalho baseada em `e15532d76cd8c95f3a64619527d461341c8d2d85`. O wrapper exercitou configuração, proxy confiável, armazenamento, worker e rotas de `serve`; o sandbox do executável não fez parte deste ensaio.
+Fixture descartável do [spike](spikes/authentik-oidc-scim.md), com Authentik **2026.8.3**, PostgreSQL **18.6** e Valkey **9.0.3** fixados por digest. O provider apontou para o registry com SQLite e migration 50, em Docker rootless com rede interna, sem portas publicadas. O trânsito HTTPS teve verificação de certificado por CA local nos dois sentidos. O ensaio invocou os comandos reais do registry por um wrapper de teste na árvore de trabalho baseada em `e15532d76cd8c95f3a64619527d461341c8d2d85`. O wrapper exercitou configuração, proxy confiável, armazenamento, worker e rotas de `serve`; o sandbox do executável não fez parte deste ensaio.
 
 | Cenário | Resultado observado |
 | --- | --- |

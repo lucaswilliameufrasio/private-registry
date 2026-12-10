@@ -3,6 +3,8 @@ package server
 import (
 	"errors"
 	"net/http"
+	"strconv"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"private-registry/internal/oci"
@@ -153,6 +155,8 @@ func (h *authHTTP) registerOCIReviewRoutes(router chi.Router) {
 
 func writeOCIReviewError(response http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, oci.ErrReviewCursor):
+		writeAPIError(response, http.StatusBadRequest, "invalid_request")
 	case errors.Is(err, oci.ErrReviewUnknown):
 		writeAPIError(response, http.StatusNotFound, "not_found")
 	case errors.Is(err, oci.ErrSelfReview):
@@ -219,7 +223,31 @@ func (h *authHTTP) listOCIReviews(response http.ResponseWriter, request *http.Re
 	if !ok {
 		return
 	}
-	reviews, err := h.oci.ListReviews(request.Context(), session.UserID, chi.URLParam(request, "workspaceID"), chi.URLParam(request, "repositoryID"))
+	query := request.URL.Query()
+	for name, values := range query {
+		if (name != "after_review_id" && name != "limit") || len(values) != 1 {
+			writeAPIError(response, http.StatusBadRequest, "invalid_request")
+			return
+		}
+	}
+	after := ""
+	if values, exists := query["after_review_id"]; exists {
+		after = values[0]
+		if strings.TrimSpace(after) == "" {
+			writeAPIError(response, http.StatusBadRequest, "invalid_request")
+			return
+		}
+	}
+	limit := 200
+	if values, exists := query["limit"]; exists {
+		parsed, err := strconv.Atoi(values[0])
+		if err != nil || parsed < 1 || parsed > 200 {
+			writeAPIError(response, http.StatusBadRequest, "invalid_request")
+			return
+		}
+		limit = parsed
+	}
+	reviews, hasMore, err := h.oci.ListReviewsPage(request.Context(), session.UserID, chi.URLParam(request, "workspaceID"), chi.URLParam(request, "repositoryID"), after, limit)
 	if err != nil {
 		writeOCIReviewError(response, err)
 		return
@@ -228,9 +256,15 @@ func (h *authHTTP) listOCIReviews(response http.ResponseWriter, request *http.Re
 	for _, review := range reviews {
 		items = append(items, ociReviewResponse{ReviewID: review.ID, Digest: review.Digest, MediaType: review.MediaType, Image: review.Image, Tag: review.Tag, SubmittedBy: review.SubmittedBy, SubmittedAt: review.SubmittedAt.Format("2006-01-02T15:04:05.999999999Z07:00"), Size: review.Size})
 	}
-	writeJSON(response, http.StatusOK, struct {
-		Reviews []ociReviewResponse `json:"reviews"`
-	}{items})
+	result := struct {
+		Reviews      []ociReviewResponse `json:"reviews"`
+		HasMore      bool                `json:"has_more"`
+		NextReviewID string              `json:"next_review_id,omitempty"`
+	}{Reviews: items, HasMore: hasMore}
+	if hasMore && len(reviews) > 0 {
+		result.NextReviewID = reviews[len(reviews)-1].ID
+	}
+	writeJSON(response, http.StatusOK, result)
 }
 
 // getOCIReviewManifest returns the submitted document as an attachment so a

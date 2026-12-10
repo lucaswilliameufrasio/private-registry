@@ -25,7 +25,7 @@ func (s *ReceiptService) OpenPublishedArchiveWithToken(ctx context.Context, toke
 	}
 	var digest string
 	var size int64
-	err = s.repositories.WithPersonalReadTokenTransaction(ctx, token, workspace, repository, func(tx *sql.Tx, _ string) error {
+	err = withPubReadToken(ctx, s.repositories, s.driver, token, workspace, repository, func(tx *sql.Tx, _ string) error {
 		if err := repositories.RequireFormat(ctx, tx, s.driver, workspace, repository, repositories.FormatPub); err != nil {
 			return err
 		}

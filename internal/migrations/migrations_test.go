@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"io/fs"
-	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -16,44 +15,6 @@ import (
 	"private-registry/internal/config"
 	"private-registry/internal/database"
 )
-
-func appliedMigrationRange(report Report, first int64) bool {
-	if report.CurrentVersion < 48 || report.CurrentVersion != report.TargetVersion ||
-		int64(len(report.AppliedVersions)) != report.TargetVersion-first+1 {
-		return false
-	}
-	for offset, version := range report.AppliedVersions {
-		if version != first+int64(offset) {
-			return false
-		}
-	}
-	return true
-}
-
-func latestBundledTestMigration(t *testing.T, driver config.DatabaseDriver) int {
-	t.Helper()
-	items, err := fs.Glob(embeddedMigrations, "sql/"+string(driver)+"/*.sql")
-	if err != nil || len(items) < 48 {
-		t.Fatalf("migration bundle is missing Hex schema: %v", err)
-	}
-	return len(items)
-}
-
-// Historical upgrade fixtures explicitly remove migrations through v47.
-// Keep later migrations out of those fixtures while allowing broken migration
-// inputs to include the current migration bundle.
-func preHexMigrationFS(t *testing.T, filename, contents string) fs.FS {
-	t.Helper()
-	files := migrationFS(t, filename, contents).(fstest.MapFS)
-	for name := range files {
-		version, _, _ := strings.Cut(path.Base(name), "_")
-		n, err := strconv.Atoi(version)
-		if err == nil && n >= 48 {
-			delete(files, name)
-		}
-	}
-	return files
-}
 
 func TestMigrateSQLiteIsRepeatableAndPersistsInstallationIdentity(t *testing.T) {
 	cfg := sqliteConfig(t)
@@ -69,16 +30,15 @@ func TestMigrateSQLiteIsRepeatableAndPersistsInstallationIdentity(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	target := latestBundledTestMigration(t, cfg.DatabaseDriver)
-	if len(first.AppliedVersions) != target {
+	if len(first.AppliedVersions) != 52 {
 		t.Fatalf("unexpected first migration report: %+v", first)
 	}
 	for index, version := range first.AppliedVersions {
 		if version != int64(index+1) {
-			t.Fatalf("migration %d at position %d; want sequential versions 1–%d", version, index, target)
+			t.Fatalf("migration %d at position %d; want sequential versions 1–52", version, index)
 		}
 	}
-	if first.CurrentVersion != int64(target) || first.TargetVersion != int64(target) {
+	if first.CurrentVersion != 52 || first.TargetVersion != 52 {
 		t.Fatalf("unexpected migrated version: %+v", first)
 	}
 	parsedID, err := uuid.Parse(first.InstallationID)
@@ -101,14 +61,14 @@ func TestMigrateSQLiteIsRepeatableAndPersistsInstallationIdentity(t *testing.T) 
 	if err := db.QueryRowContext(ctx, "SELECT count(*) FROM registry_migration_attempts WHERE status = 'succeeded'").Scan(&succeeded); err != nil {
 		t.Fatal(err)
 	}
-	if succeeded != target {
+	if succeeded != 52 {
 		t.Fatalf("unexpected successful migration attempts: %d", succeeded)
 	}
 	var checksumCount int
 	if err := db.QueryRowContext(ctx, "SELECT count(*) FROM registry_migration_checksums").Scan(&checksumCount); err != nil {
 		t.Fatal(err)
 	}
-	if checksumCount != target {
+	if checksumCount != 52 {
 		t.Fatalf("unexpected migration checksum count: %d", checksumCount)
 	}
 	var credentialTableExists bool
@@ -292,7 +252,7 @@ func TestSQLiteUpgradePreservesExistingGenericRepository(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := preHexMigrationFS(t, path, string(first)).(fstest.MapFS)
+	old := migrationFS(t, path, string(first)).(fstest.MapFS)
 	delete(old, "sql/sqlite/000017_go_modules.sql")
 	delete(old, "sql/postgres/000017_go_modules.sql")
 	delete(old, "sql/sqlite/000018_cargo_repository_format.sql")
@@ -354,7 +314,17 @@ func TestSQLiteUpgradePreservesExistingGenericRepository(t *testing.T) {
 	delete(old, "sql/sqlite/000046_email_delivery.sql")
 	delete(old, "sql/postgres/000046_email_delivery.sql")
 	delete(old, "sql/sqlite/000047_email_failures.sql")
+	delete(old, "sql/sqlite/000048_job_dead_letter_code.sql")
 	delete(old, "sql/postgres/000047_email_failures.sql")
+	delete(old, "sql/postgres/000048_job_dead_letter_code.sql")
+	delete(old, "sql/sqlite/000049_hex_repository.sql")
+	delete(old, "sql/postgres/000049_hex_repository.sql")
+	delete(old, "sql/sqlite/000050_scim.sql")
+	delete(old, "sql/postgres/000050_scim.sql")
+	delete(old, "sql/sqlite/000051_object_operation_runs.sql")
+	delete(old, "sql/postgres/000051_object_operation_runs.sql")
+	delete(old, "sql/sqlite/000052_oci_referrers.sql")
+	delete(old, "sql/postgres/000052_oci_referrers.sql")
 	report, err := migrateWithFS(ctx, db, cfg, old)
 	if err != nil || report.CurrentVersion != 16 {
 		t.Fatalf("prepare v16 schema: report=%+v err=%v", report, err)
@@ -378,7 +348,7 @@ func TestSQLiteUpgradePreservesExistingGenericRepository(t *testing.T) {
 		t.Fatal(err)
 	}
 	report, err = Migrate(ctx, db, cfg)
-	if err != nil || !appliedMigrationRange(report, 17) {
+	if err != nil || report.CurrentVersion != 52 || len(report.AppliedVersions) != 36 || report.AppliedVersions[0] != 17 || report.AppliedVersions[1] != 18 || report.AppliedVersions[2] != 19 || report.AppliedVersions[3] != 20 || report.AppliedVersions[4] != 21 || report.AppliedVersions[5] != 22 || report.AppliedVersions[6] != 23 || report.AppliedVersions[7] != 24 || report.AppliedVersions[8] != 25 || report.AppliedVersions[9] != 26 || report.AppliedVersions[10] != 27 || report.AppliedVersions[11] != 28 || report.AppliedVersions[12] != 29 || report.AppliedVersions[13] != 30 || report.AppliedVersions[14] != 31 || report.AppliedVersions[15] != 32 || report.AppliedVersions[16] != 33 || report.AppliedVersions[17] != 34 || report.AppliedVersions[18] != 35 || report.AppliedVersions[19] != 36 || report.AppliedVersions[20] != 37 || report.AppliedVersions[21] != 38 || report.AppliedVersions[22] != 39 || report.AppliedVersions[23] != 40 || report.AppliedVersions[24] != 41 || report.AppliedVersions[25] != 42 || report.AppliedVersions[26] != 43 || report.AppliedVersions[27] != 44 || report.AppliedVersions[28] != 45 || report.AppliedVersions[29] != 46 || report.AppliedVersions[30] != 47 || report.AppliedVersions[31] != 48 || report.AppliedVersions[32] != 49 || report.AppliedVersions[33] != 50 || report.AppliedVersions[34] != 51 || report.AppliedVersions[35] != 52 {
 		t.Fatalf("upgrade to v30: report=%+v err=%v", report, err)
 	}
 	var format, retained, status, publishedAt string
@@ -389,6 +359,73 @@ func TestSQLiteUpgradePreservesExistingGenericRepository(t *testing.T) {
 	if err := db.QueryRowContext(ctx, `SELECT sha256 FROM registry_generic_artifact_files WHERE artifact_file_id = ? AND artifact_version_id = ?`, fileID, versionID).Scan(&retainedDigest); err != nil || retainedDigest != digest {
 		t.Fatalf("upgrade changed existing file reference: err=%v", err)
 	}
+}
+
+func TestMigrateAllowsEditingPendingMigrationButNotApplied(t *testing.T) {
+	cfg := sqliteConfig(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+	db, err := database.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(closeDatabase(t, db))
+
+	// Prepare a database at v16 so v17 is still pending.
+	prepared, err := migrateWithFS(ctx, db, cfg, sqliteMigrationsThrough(t, 16))
+	if err != nil || prepared.CurrentVersion != 16 {
+		t.Fatalf("prepare v16 schema: report=%+v err=%v", prepared, err)
+	}
+	path := "sql/sqlite/000017_go_modules.sql"
+	original, err := fs.ReadFile(embeddedMigrations, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A pending migration may still be corrected: the recorded checksum
+	// follows the new source and the upgrade proceeds.
+	editedPending := migrationFS(t, path, "-- pending correction\n"+string(original))
+	upgraded, err := migrateWithFS(ctx, db, cfg, editedPending)
+	if err != nil {
+		t.Fatalf("edited pending migration was rejected: %v", err)
+	}
+	if upgraded.CurrentVersion != 52 {
+		t.Fatalf("edited pending migration left schema at %d", upgraded.CurrentVersion)
+	}
+
+	// Once applied, the same migration is immutable.
+	editedApplied := migrationFS(t, path, "-- applied correction\n"+string(original))
+	if _, err := migrateWithFS(ctx, db, cfg, editedApplied); err == nil || !strings.Contains(err.Error(), "checksum") {
+		t.Fatalf("edited applied migration was not rejected with a checksum error: %v", err)
+	}
+}
+
+func sqliteMigrationsThrough(t *testing.T, maxVersion int64) fs.FS {
+	t.Helper()
+	entries, err := fs.ReadDir(embeddedMigrations, "sql/sqlite")
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := make(fstest.MapFS)
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		version, err := strconv.ParseInt(name[:6], 10, 64)
+		if err != nil {
+			t.Fatalf("test migration name %q is not versioned: %v", name, err)
+		}
+		if version > maxVersion {
+			continue
+		}
+		data, err := fs.ReadFile(embeddedMigrations, "sql/sqlite/"+name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files["sql/sqlite/"+name] = &fstest.MapFile{Data: data}
+	}
+	return files
 }
 
 func sqliteConfig(t *testing.T) config.Config {
@@ -453,7 +490,11 @@ func migrationFS(t *testing.T, path, contents string) fs.FS {
 		"sql/sqlite/000045_service_accounts_recovery_passkeys.sql",
 		"sql/sqlite/000046_email_delivery.sql",
 		"sql/sqlite/000047_email_failures.sql",
-		"sql/sqlite/000048_hex_repository.sql",
+		"sql/sqlite/000048_job_dead_letter_code.sql",
+		"sql/sqlite/000049_hex_repository.sql",
+		"sql/sqlite/000050_scim.sql",
+		"sql/sqlite/000051_object_operation_runs.sql",
+		"sql/sqlite/000052_oci_referrers.sql",
 		"sql/postgres/000001_installation.sql",
 		"sql/postgres/000002_identity_workspaces.sql",
 		"sql/postgres/000003_local_bootstrap.sql",
@@ -501,26 +542,11 @@ func migrationFS(t *testing.T, path, contents string) fs.FS {
 		"sql/postgres/000045_service_accounts_recovery_passkeys.sql",
 		"sql/postgres/000046_email_delivery.sql",
 		"sql/postgres/000047_email_failures.sql",
-		"sql/postgres/000048_hex_repository.sql",
+		"sql/postgres/000048_job_dead_letter_code.sql",
 	} {
 		data, err := fs.ReadFile(embeddedMigrations, filename)
 		if err != nil {
 			t.Fatalf("read embedded test migration %q: %v", filename, err)
-		}
-		files[filename] = data
-	}
-	// Include later bundled migrations without changing the historical fixtures.
-	later, err := fs.Glob(embeddedMigrations, "sql/*/*.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, filename := range later {
-		if _, exists := files[filename]; exists {
-			continue
-		}
-		data, err := fs.ReadFile(embeddedMigrations, filename)
-		if err != nil {
-			t.Fatal(err)
 		}
 		files[filename] = data
 	}

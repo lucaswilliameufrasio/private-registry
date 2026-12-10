@@ -4,8 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"strings"
 
+	"private-registry/internal/config"
 	"private-registry/internal/repositories"
 )
 
@@ -66,10 +68,28 @@ func (s *ReservationService) ReadPublishedVersionsWithToken(ctx context.Context,
 		return nil
 	}
 	var err error
+	err = withPubReadToken(ctx, s.repositories, s.driver, token, workspace, repository, read)
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// withPubReadToken validates either a personal read token or a publication
+// token whose holder still has the reader grant for the repository. Both read
+// paths use it so a credential that can list metadata can also fetch the
+// published archive it points to.
+func withPubReadToken(ctx context.Context, repos *repositories.Service, driver config.DatabaseDriver, token, workspace, repository string, read func(*sql.Tx, string) error) error {
 	if strings.HasPrefix(token, "prpw_") {
-		err = s.repositories.WithPubWriteTokenTransaction(ctx, token, workspace, repository, func(tx *sql.Tx, actor string) error {
+		bind := func(n int) string {
+			if driver == config.Postgres {
+				return fmt.Sprintf("$%d", n)
+			}
+			return "?"
+		}
+		return repos.WithPubWriteTokenTransaction(ctx, token, workspace, repository, func(tx *sql.Tx, actor string) error {
 			tokenID, _, _ := strings.Cut(strings.TrimPrefix(token, "prpw_"), ".")
-			query := `SELECT EXISTS (SELECT 1 FROM registry_pub_write_tokens t JOIN registry_repository_grants g ON g.grant_id = t.reader_grant_id WHERE t.token_id = ` + s.bind(1) + ` AND g.user_id = ` + s.bind(2) + ` AND g.workspace_id = ` + s.bind(3) + ` AND g.repository_id = ` + s.bind(4) + ` AND g.role = 'reader' AND g.revoked_at IS NULL)`
+			query := `SELECT EXISTS (SELECT 1 FROM registry_pub_write_tokens t JOIN registry_repository_grants g ON g.grant_id = t.reader_grant_id WHERE t.token_id = ` + bind(1) + ` AND g.user_id = ` + bind(2) + ` AND g.workspace_id = ` + bind(3) + ` AND g.repository_id = ` + bind(4) + ` AND g.role = 'reader' AND g.revoked_at IS NULL)`
 			var granted bool
 			if err := tx.QueryRowContext(ctx, query, tokenID, actor, workspace, repository).Scan(&granted); err != nil {
 				return errors.New("Pub reader grant could not be checked")
@@ -79,11 +99,6 @@ func (s *ReservationService) ReadPublishedVersionsWithToken(ctx context.Context,
 			}
 			return read(tx, actor)
 		})
-	} else {
-		err = s.repositories.WithPersonalReadTokenTransaction(ctx, token, workspace, repository, read)
 	}
-	if err != nil {
-		return nil, err
-	}
-	return result, nil
+	return repos.WithPersonalReadTokenTransaction(ctx, token, workspace, repository, read)
 }

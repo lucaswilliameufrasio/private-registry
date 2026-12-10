@@ -36,7 +36,7 @@ func exercisePubCatalogMigration(t *testing.T, ctx context.Context, db *sql.DB, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := preHexMigrationFS(t, "sql/sqlite/000001_installation.sql", string(first)).(fstest.MapFS)
+	old := migrationFS(t, "sql/sqlite/000001_installation.sql", string(first)).(fstest.MapFS)
 	delete(old, "sql/sqlite/000034_pub_catalog.sql")
 	delete(old, "sql/postgres/000034_pub_catalog.sql")
 	delete(old, "sql/sqlite/000035_pub_write_tokens.sql")
@@ -64,7 +64,17 @@ func exercisePubCatalogMigration(t *testing.T, ctx context.Context, db *sql.DB, 
 	delete(old, "sql/sqlite/000046_email_delivery.sql")
 	delete(old, "sql/postgres/000046_email_delivery.sql")
 	delete(old, "sql/sqlite/000047_email_failures.sql")
+	delete(old, "sql/sqlite/000048_job_dead_letter_code.sql")
 	delete(old, "sql/postgres/000047_email_failures.sql")
+	delete(old, "sql/postgres/000048_job_dead_letter_code.sql")
+	delete(old, "sql/sqlite/000049_hex_repository.sql")
+	delete(old, "sql/postgres/000049_hex_repository.sql")
+	delete(old, "sql/sqlite/000050_scim.sql")
+	delete(old, "sql/postgres/000050_scim.sql")
+	delete(old, "sql/sqlite/000051_object_operation_runs.sql")
+	delete(old, "sql/postgres/000051_object_operation_runs.sql")
+	delete(old, "sql/sqlite/000052_oci_referrers.sql")
+	delete(old, "sql/postgres/000052_oci_referrers.sql")
 	if report, err := migrateWithFS(ctx, db, cfg, old); err != nil || report.CurrentVersion != 33 {
 		t.Fatalf("prepare v33 fixture: %+v err=%v", report, err)
 	}
@@ -93,7 +103,7 @@ func exercisePubCatalogMigration(t *testing.T, ctx context.Context, db *sql.DB, 
 		return
 	}
 	report, err := Migrate(ctx, db, cfg)
-	if err != nil || !appliedMigrationRange(report, 34) {
+	if err != nil || report.CurrentVersion != 52 || len(report.AppliedVersions) != 19 || report.AppliedVersions[0] != 34 || report.AppliedVersions[1] != 35 || report.AppliedVersions[2] != 36 || report.AppliedVersions[3] != 37 || report.AppliedVersions[4] != 38 || report.AppliedVersions[5] != 39 || report.AppliedVersions[6] != 40 || report.AppliedVersions[7] != 41 || report.AppliedVersions[8] != 42 || report.AppliedVersions[9] != 43 || report.AppliedVersions[10] != 44 || report.AppliedVersions[11] != 45 || report.AppliedVersions[12] != 46 || report.AppliedVersions[13] != 47 || report.AppliedVersions[14] != 48 || report.AppliedVersions[15] != 49 || report.AppliedVersions[16] != 50 || report.AppliedVersions[17] != 51 || report.AppliedVersions[18] != 52 {
 		t.Fatalf("Pub catalog upgrade: %+v err=%v", report, err)
 	}
 	if err := VerifyCurrent(ctx, db, cfg.DatabaseDriver, report.InstallationID); err != nil {

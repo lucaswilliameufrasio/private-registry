@@ -135,15 +135,29 @@ func listenDNSPair(listenUDP func() (net.PacketConn, error), listenTCP func(stri
 }
 
 func TestDNSPairRetriesOccupiedTCPPort(t *testing.T) {
-	occupied, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	var occupied net.Listener
+	var first net.PacketConn
+	for attempt := 0; attempt < 32; attempt++ {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		packet, bindErr := net.ListenPacket("udp", listener.Addr().String())
+		if bindErr == nil {
+			occupied, first = listener, packet
+			break
+		}
+		if closeErr := listener.Close(); closeErr != nil {
+			t.Fatal(closeErr)
+		}
+		if !errors.Is(bindErr, syscall.EADDRINUSE) {
+			t.Fatal(bindErr)
+		}
+	}
+	if occupied == nil || first == nil {
+		t.Fatal("could not reserve a shared UDP/TCP fixture port")
 	}
 	defer occupied.Close()
-	first, err := net.ListenPacket("udp", occupied.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
 	attempts := 0
 	udp, tcp, err := listenDNSPair(func() (net.PacketConn, error) {
 		attempts++

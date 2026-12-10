@@ -10,7 +10,7 @@ não há sockets, serviços externos nem configuração de operador.
 **Reavaliação dos HTTP 503:** sob concorrência, o limitador de tentativas de
 autenticação consultava o relógio antes de adquirir a trava e podia considerar
 futura uma tentativa válida. A regressão `TestPersonalTokenAttemptSamplesTimeAfterWaiting`
-reproduziu essa ordem. Depois da correção, em três rodadas com schema 49,
+reproduziu essa ordem. Depois da correção, em três rodadas com schema 50,
 dois publicadores, dois leitores e backup concorrente, não houve erros em
 600 publicações e 4.346 leituras. Destas, 31 leituras se sobrepuseram ao
 backup. A causa dos dois 503 da medição original não foi registrada.

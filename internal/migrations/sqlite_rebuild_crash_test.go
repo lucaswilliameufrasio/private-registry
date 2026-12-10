@@ -43,7 +43,7 @@ func exerciseSQLiteRebuildProcessCrash(t *testing.T, version int) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := preHexMigrationFS(t, "sql/sqlite/000001_installation.sql", string(first)).(fstest.MapFS)
+	old := migrationFS(t, "sql/sqlite/000001_installation.sql", string(first)).(fstest.MapFS)
 	if version == 18 {
 		for _, engine := range []string{"sqlite", "postgres"} {
 			for _, name := range []string{"000018_cargo_repository_format.sql", "000019_cargo_catalog.sql", "000020_cargo_write_tokens.sql", "000021_cargo_reservations.sql", "000022_cargo_receipts.sql", "000023_cargo_review.sql", "000024_cargo_publications.sql"} {
@@ -96,7 +96,17 @@ func exerciseSQLiteRebuildProcessCrash(t *testing.T, version int) {
 	delete(old, "sql/sqlite/000046_email_delivery.sql")
 	delete(old, "sql/postgres/000046_email_delivery.sql")
 	delete(old, "sql/sqlite/000047_email_failures.sql")
+	delete(old, "sql/sqlite/000048_job_dead_letter_code.sql")
 	delete(old, "sql/postgres/000047_email_failures.sql")
+	delete(old, "sql/postgres/000048_job_dead_letter_code.sql")
+	delete(old, "sql/sqlite/000049_hex_repository.sql")
+	delete(old, "sql/postgres/000049_hex_repository.sql")
+	delete(old, "sql/sqlite/000050_scim.sql")
+	delete(old, "sql/postgres/000050_scim.sql")
+	delete(old, "sql/sqlite/000051_object_operation_runs.sql")
+	delete(old, "sql/postgres/000051_object_operation_runs.sql")
+	delete(old, "sql/sqlite/000052_oci_referrers.sql")
+	delete(old, "sql/postgres/000052_oci_referrers.sql")
 	if report, err := migrateWithFS(ctx, db, cfg, old); err != nil || report.CurrentVersion != int64(version-1) {
 		t.Fatalf("prepare pre-rebuild fixture: %+v err=%v", report, err)
 	}
@@ -186,7 +196,7 @@ func exerciseSQLiteRebuildProcessCrash(t *testing.T, version int) {
 		}
 	}
 	report, err := Migrate(ctx, db, cfg)
-	if err != nil || report.CurrentVersion < 48 || report.CurrentVersion != report.TargetVersion {
+	if err != nil || report.CurrentVersion != 52 {
 		t.Fatalf("migration did not resume after synthetic crash: %+v err=%v", report, err)
 	}
 	if err := VerifyCurrent(ctx, db, cfg.DatabaseDriver, report.InstallationID); err != nil {

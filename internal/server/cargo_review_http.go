@@ -119,7 +119,7 @@ func (h *authHTTP) revokeCargoReviewer(response http.ResponseWriter, request *ht
 
 func (h *authHTTP) listCargoReviews(response http.ResponseWriter, request *http.Request) {
 	session, ok := h.validateAuthenticatedSession(response, request)
-	if !ok {
+	if !ok || !requireRecentMFA(response, session) {
 		return
 	}
 	query := request.URL.Query()
@@ -167,7 +167,7 @@ func (h *authHTTP) listCargoReviews(response http.ResponseWriter, request *http.
 
 func (h *authHTTP) getCargoReviewArchive(response http.ResponseWriter, request *http.Request) {
 	session, ok := h.validateAuthenticatedSession(response, request)
-	if !ok {
+	if !ok || !requireRecentMFA(response, session) {
 		return
 	}
 	deadline := time.Now().Add(goRequestTimeout)

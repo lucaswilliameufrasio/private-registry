@@ -45,7 +45,7 @@ func (s *Service) ListDeadJobs(ctx context.Context, actorUserID, after string, p
 		if err := requireActiveAdministrator(ctx, tx, s.driver, actorID); err != nil {
 			return err
 		}
-		query := `SELECT job_id, kind, attempts, max_attempts, last_failure_code, revision, updated_at_ms FROM registry_jobs WHERE status = 'dead' AND job_id > ` + bind(s.driver, 1) + ` ORDER BY job_id LIMIT ` + bind(s.driver, 2)
+		query := `SELECT job_id, kind, attempts, max_attempts, COALESCE(dead_letter_code, last_failure_code), revision, updated_at_ms FROM registry_jobs WHERE status = 'dead' AND job_id > ` + bind(s.driver, 1) + ` ORDER BY job_id LIMIT ` + bind(s.driver, 2)
 		rows, err := tx.QueryContext(ctx, query, after, pageSize+1)
 		if err != nil {
 			return errors.New("dead jobs could not be listed")

@@ -188,5 +188,5 @@ func (a *AuthentikLogin) Complete(ctx context.Context, sealed, state, code strin
 	if err != nil {
 		return Result{}, ErrUnavailable
 	}
-	return a.auth.issuePrimarySession(ctx, userID, requiresMFA)
+	return a.auth.issuePrimarySession(ctx, userID, requiresMFA, nil, nil)
 }

@@ -1,5 +1,5 @@
 -- +goose Up
--- Requires migration 50. Apply with registry migrate so the published
+-- Requires migration 51. Apply with registry migrate so the published
 -- manifests are indexed in the same transaction as this schema change.
 CREATE TABLE registry_oci_referrers (
     repository_id TEXT NOT NULL,

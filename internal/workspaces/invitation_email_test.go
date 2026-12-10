@@ -91,6 +91,17 @@ func TestEmailedInvitationConfirmsTheRedeemedAddress(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	firstPage, hasMore, err := service.ListInvitationsPage(ctx, adminID, workspace.ID, "", 1)
+	if err != nil || !hasMore || len(firstPage) != 1 || firstPage[0].ID != plain.ID {
+		t.Fatalf("first invitation page: %+v more=%t err=%v", firstPage, hasMore, err)
+	}
+	secondPage, hasMore, err := service.ListInvitationsPage(ctx, adminID, workspace.ID, firstPage[0].ID, 1)
+	if err != nil || hasMore || len(secondPage) != 1 || secondPage[0].ID != issued.ID {
+		t.Fatalf("second invitation page: %+v more=%t err=%v", secondPage, hasMore, err)
+	}
+	if _, _, err := service.ListInvitationsPage(ctx, adminID, workspace.ID, "not-a-uuid", 1); !errors.Is(err, ErrInvalidInvitation) {
+		t.Fatalf("invalid invitation cursor = %v; want ErrInvalidInvitation", err)
+	}
 	other, _, err := service.RedeemInvitation(ctx, plain.Token, "plain.person", "Plain Person", []byte("synthetic-invited-password-never-reuse"))
 	if err != nil {
 		t.Fatal(err)

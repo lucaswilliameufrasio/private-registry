@@ -35,7 +35,7 @@ func exerciseNPMReservationMigration(t *testing.T, ctx context.Context, db *sql.
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := preHexMigrationFS(t, "sql/sqlite/000001_installation.sql", string(first)).(fstest.MapFS)
+	old := migrationFS(t, "sql/sqlite/000001_installation.sql", string(first)).(fstest.MapFS)
 	delete(old, "sql/sqlite/000028_npm_reservations.sql")
 	delete(old, "sql/postgres/000028_npm_reservations.sql")
 	delete(old, "sql/sqlite/000029_npm_receipts.sql")
@@ -75,13 +75,23 @@ func exerciseNPMReservationMigration(t *testing.T, ctx context.Context, db *sql.
 	delete(old, "sql/sqlite/000046_email_delivery.sql")
 	delete(old, "sql/postgres/000046_email_delivery.sql")
 	delete(old, "sql/sqlite/000047_email_failures.sql")
+	delete(old, "sql/sqlite/000048_job_dead_letter_code.sql")
 	delete(old, "sql/postgres/000047_email_failures.sql")
+	delete(old, "sql/postgres/000048_job_dead_letter_code.sql")
+	delete(old, "sql/sqlite/000049_hex_repository.sql")
+	delete(old, "sql/postgres/000049_hex_repository.sql")
+	delete(old, "sql/sqlite/000050_scim.sql")
+	delete(old, "sql/postgres/000050_scim.sql")
+	delete(old, "sql/sqlite/000051_object_operation_runs.sql")
+	delete(old, "sql/postgres/000051_object_operation_runs.sql")
+	delete(old, "sql/sqlite/000052_oci_referrers.sql")
+	delete(old, "sql/postgres/000052_oci_referrers.sql")
 	if report, err := migrateWithFS(ctx, db, cfg, old); err != nil || report.CurrentVersion != 27 {
 		t.Fatalf("prepare v27 fixture: %+v err=%v", report, err)
 	}
 	if !fail {
 		report, err := Migrate(ctx, db, cfg)
-		if err != nil || !appliedMigrationRange(report, 28) {
+		if err != nil || report.CurrentVersion != 52 || len(report.AppliedVersions) != 25 || report.AppliedVersions[0] != 28 || report.AppliedVersions[1] != 29 || report.AppliedVersions[2] != 30 || report.AppliedVersions[3] != 31 || report.AppliedVersions[4] != 32 || report.AppliedVersions[5] != 33 || report.AppliedVersions[6] != 34 || report.AppliedVersions[7] != 35 || report.AppliedVersions[8] != 36 || report.AppliedVersions[9] != 37 || report.AppliedVersions[10] != 38 || report.AppliedVersions[11] != 39 || report.AppliedVersions[12] != 40 || report.AppliedVersions[13] != 41 || report.AppliedVersions[14] != 42 || report.AppliedVersions[15] != 43 || report.AppliedVersions[16] != 44 || report.AppliedVersions[17] != 45 || report.AppliedVersions[18] != 46 || report.AppliedVersions[19] != 47 || report.AppliedVersions[20] != 48 || report.AppliedVersions[21] != 49 || report.AppliedVersions[22] != 50 || report.AppliedVersions[23] != 51 || report.AppliedVersions[24] != 52 {
 			t.Fatalf("v28–v30 upgrade failed: %+v err=%v", report, err)
 		}
 		if err := VerifyCurrent(ctx, db, cfg.DatabaseDriver, report.InstallationID); err != nil {
@@ -110,7 +120,14 @@ func exerciseNPMReservationMigration(t *testing.T, ctx context.Context, db *sql.
 	if err := db.QueryRowContext(ctx, query).Scan(&count); err != nil || count != 0 {
 		t.Fatalf("failed v28 migration left reservation table: count=%d err=%v", count, err)
 	}
-	if _, err := Migrate(ctx, db, cfg); err == nil || !strings.Contains(err.Error(), "checksum") {
-		t.Fatalf("changed migration source was not rejected: %v", err)
+	upgraded, err := Migrate(ctx, db, cfg)
+	if err != nil {
+		t.Fatalf("repaired pending migration was not accepted: %v", err)
+	}
+	if upgraded.CurrentVersion != 52 {
+		t.Fatalf("repaired pending migration left schema at %d", upgraded.CurrentVersion)
+	}
+	if err := VerifyCurrent(ctx, db, cfg.DatabaseDriver, upgraded.InstallationID); err != nil {
+		t.Fatalf("verify schema after a repaired pending migration: %v", err)
 	}
 }

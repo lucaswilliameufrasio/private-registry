@@ -42,7 +42,7 @@ func CollectSQLiteS3(ctx context.Context, db *sql.DB, dataDir string, store stor
 		return CollectionReport{}, err
 	}
 	var id uuid.UUID
-	report, err := collect(ctx, db, config.SQLite, store, now, grace, true, func() error {
+	report, err := collectWithHook(ctx, db, config.SQLite, store, now, grace, true, func() error {
 		if err := context.Cause(ctx); err != nil {
 			return err
 		}

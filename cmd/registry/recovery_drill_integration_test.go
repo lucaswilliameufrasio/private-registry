@@ -125,6 +125,12 @@ func testTotalLossRecovery(t *testing.T, driver config.DatabaseDriver) {
 	start = time.Now()
 	target.mustRun("restore-backup", "--identity", identityPath)
 	t.Logf("restore into empty destination: %s", time.Since(start).Round(time.Millisecond))
+	// A backup taken from a running PostgreSQL installation carries its active
+	// object-operation reservation. Release it with the documented recovery
+	// command before serving the restored copy.
+	if driver == config.Postgres {
+		target.mustRun("recover-object-maintenance", "--confirm-stopped", target.activeOperationRun(t))
+	}
 
 	// Restoration can rebuild the database and objects without the master
 	// key. A valid but unrelated master key cannot unlock the restored TOTP.

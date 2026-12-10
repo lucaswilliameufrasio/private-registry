@@ -50,6 +50,17 @@ func InspectArchive(ctx context.Context, source io.Reader, name, version string,
 	tarReader := tar.NewReader(uncompressed)
 	seen := make(map[string]byte)
 	parents := make(map[string]struct{})
+	// spellings keeps the original spelling of every path and implicit parent
+	// directory. Two paths that differ only by case must be rejected even when
+	// the directories themselves have no explicit tar entry.
+	spellings := make(map[string]string)
+	claimSpelling := func(lower, original string) error {
+		if existing, found := spellings[lower]; found && existing != original {
+			return errors.New("npm archive contains paths that differ only by case")
+		}
+		spellings[lower] = original
+		return nil
+	}
 	var result ArchiveContents
 	for {
 		header, err := tarReader.Next()
@@ -66,7 +77,8 @@ func InspectArchive(ctx context.Context, source io.Reader, name, version string,
 		if header.Typeflag != tar.TypeReg && header.Typeflag != tar.TypeRegA && header.Typeflag != tar.TypeDir {
 			return ArchiveContents{}, errors.New("npm archive entry type is unsupported")
 		}
-		canonical := strings.ToLower(strings.TrimSuffix(header.Name, "/"))
+		original := strings.TrimSuffix(header.Name, "/")
+		canonical := strings.ToLower(original)
 		if _, exists := seen[canonical]; exists {
 			return ArchiveContents{}, errors.New("npm archive contains duplicate paths")
 		}
@@ -75,11 +87,19 @@ func InspectArchive(ctx context.Context, source io.Reader, name, version string,
 				return ArchiveContents{}, errors.New("npm archive file conflicts with a directory")
 			}
 		}
+		originalParent := path.Dir(original)
 		for parent := path.Dir(canonical); parent != "." && parent != "/"; parent = path.Dir(parent) {
 			if kind, exists := seen[parent]; exists && kind != tar.TypeDir {
 				return ArchiveContents{}, errors.New("npm archive file conflicts with a directory")
 			}
+			if err := claimSpelling(parent, originalParent); err != nil {
+				return ArchiveContents{}, err
+			}
+			originalParent = path.Dir(originalParent)
 			parents[parent] = struct{}{}
+		}
+		if err := claimSpelling(canonical, original); err != nil {
+			return ArchiveContents{}, err
 		}
 		seen[canonical] = header.Typeflag
 		if header.Name == "package/package.json" {

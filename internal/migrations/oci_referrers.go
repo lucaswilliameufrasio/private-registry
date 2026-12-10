@@ -12,7 +12,7 @@ import (
 	"private-registry/internal/oci/manifest"
 )
 
-const ociReferrersVersion = 51
+const ociReferrersVersion = 52
 
 func newMigrationProvider(db *sql.DB, driver config.DatabaseDriver, dialect goose.Dialect, engineFS fs.FS) (*goose.Provider, error) {
 	store, err := goosedb.NewStore(dialect, gooseTable)

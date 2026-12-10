@@ -247,7 +247,8 @@ type artifactVersionResponse struct {
 }
 
 type apiErrorResponse struct {
-	Error string `json:"error"`
+	Error   string `json:"error"`
+	Message string `json:"message,omitempty"`
 }
 
 // NewHandler composes health probes, authentication, administration, and the
@@ -393,6 +394,7 @@ func (h *authHTTP) registerRoutes(router chi.Router) {
 	router.Delete("/api/v1/workspaces/{workspaceID}/repositories/{repositoryID}/grants/{userID}/{role}", h.revokeRepositoryRole)
 	router.Post("/api/v1/workspaces/{workspaceID}/repositories/{repositoryID}/artifacts/uploads", h.startArtifactUpload)
 	router.Put("/api/v1/workspaces/{workspaceID}/repositories/{repositoryID}/artifacts/uploads/{uploadSessionID}", h.receiveArtifactUpload)
+	router.Post("/api/v1/workspaces/{workspaceID}/repositories/{repositoryID}/artifacts/uploads/{uploadSessionID}/cancel", h.cancelArtifactUpload)
 	router.Get("/api/v1/workspaces/{workspaceID}/repositories/{repositoryID}/artifacts/{artifactVersionID}", h.getArtifactVersion)
 	router.Post("/api/v1/workspaces/{workspaceID}/repositories/{repositoryID}/artifacts/{artifactVersionID}/publish", h.publishArtifactVersion)
 	h.registerArtifactAssetRoutes(router)
@@ -796,6 +798,28 @@ func (h *authHTTP) receiveArtifactUpload(response http.ResponseWriter, request *
 		Status:            uploadSession.Status,
 		ExpiresAt:         uploadSession.ExpiresAt.UTC().Format(time.RFC3339Nano),
 	})
+}
+
+// cancelArtifactUpload removes a declaration that will not be delivered, so a
+// mistyped path does not block the version after its session expires.
+func (h *authHTTP) cancelArtifactUpload(response http.ResponseWriter, request *http.Request) {
+	if !h.requireCanonicalRequest(response, request) {
+		return
+	}
+	_, _, session, ok := h.validateBrowserSessionWithPrincipal(response, request)
+	if !ok {
+		return
+	}
+	if !requireRecentMFA(response, session) {
+		return
+	}
+	if err := h.artifacts.CancelUpload(request.Context(), session.UserID,
+		chi.URLParam(request, "workspaceID"), chi.URLParam(request, "repositoryID"),
+		chi.URLParam(request, "uploadSessionID")); err != nil {
+		writeArtifactError(response, err)
+		return
+	}
+	writeNoContent(response)
 }
 
 func (h *authHTTP) publishArtifactVersion(response http.ResponseWriter, request *http.Request) {
@@ -1531,6 +1555,8 @@ func toArtifactVersionResponse(artifact artifacts.ArtifactVersion) artifactVersi
 
 func writeServiceError(response http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, auth.ErrPasskeyRequired):
+		writeAPIErrorWithMessage(response, http.StatusUnauthorized, "PASSKEY_REQUIRED", "use sua passkey para entrar")
 	case errors.Is(err, auth.ErrRejected), errors.Is(err, sessions.ErrSessionUnavailable):
 		writeAPIError(response, http.StatusUnauthorized, "authentication_failed")
 	case errors.Is(err, auth.ErrRateLimited):
@@ -1548,6 +1574,10 @@ func writeServiceError(response http.ResponseWriter, err error) {
 
 func writeAPIError(response http.ResponseWriter, status int, code string) {
 	writeJSON(response, status, apiErrorResponse{Error: code})
+}
+
+func writeAPIErrorWithMessage(response http.ResponseWriter, status int, code, message string) {
+	writeJSON(response, status, apiErrorResponse{Error: code, Message: message})
 }
 
 func writeJSON(response http.ResponseWriter, status int, value any) {
