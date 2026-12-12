@@ -275,6 +275,27 @@ func exerciseOCILifecycle(t *testing.T, ctx context.Context, db *sql.DB, driver 
 	if err := service.DeleteTag(ctx, owner, workspace.ID, repository.ID, "app", "v2"); err != nil {
 		t.Fatal(err)
 	}
+	// repository (36) + image (180) + tag (128) plus separators is 346
+	// characters, past the audit target_id limit of 256. The delete must
+	// still commit and record an audit row that fits.
+	longImage := strings.Repeat("a", 180)
+	longTag := strings.Repeat("b", 128)
+	if _, err := service.PutManifest(ctx, writer, workspace.ID, repository.ID, longImage, longTag, oci.MediaTypeOCIManifest, first); err != nil {
+		t.Fatalf("publish a long image and tag: %v", err)
+	}
+	if err := service.DeleteTag(ctx, owner, workspace.ID, repository.ID, longImage, longTag); err != nil {
+		t.Fatalf("delete a long image and tag: %v", err)
+	}
+	if _, err := service.GetManifest(ctx, repository.ID, longImage, longTag); !errors.Is(err, oci.ErrManifestUnknown) {
+		t.Fatalf("long tag still resolves: %v", err)
+	}
+	var longAudit string
+	if err := db.QueryRowContext(ctx, `SELECT target_id FROM registry_audit_events WHERE action = 'oci_tag.deleted' AND target_id NOT LIKE '%/app:%' ORDER BY occurred_at DESC LIMIT 1`).Scan(&longAudit); err != nil {
+		t.Fatalf("long tag audit: %v", err)
+	}
+	if len(longAudit) < 1 || len(longAudit) > 256 || !strings.HasPrefix(longAudit, repository.ID+"/") {
+		t.Fatalf("long tag audit target = %q (%d bytes)", longAudit, len(longAudit))
+	}
 	if _, err := service.GetManifest(ctx, repository.ID, "app", "v2"); !errors.Is(err, oci.ErrManifestUnknown) {
 		t.Fatalf("deleted tag still resolves: %v", err)
 	}
@@ -319,7 +340,7 @@ func exerciseOCILifecycle(t *testing.T, ctx context.Context, db *sql.DB, driver 
 		t.Fatalf("deleted referrer remains discoverable: %+v %v", refs, err)
 	}
 	var audited int
-	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM registry_audit_events WHERE action IN ('oci_tag.deleted', 'oci_manifest.deleted', 'oci_policy.changed')`).Scan(&audited); err != nil || audited != 5 {
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM registry_audit_events WHERE action IN ('oci_tag.deleted', 'oci_manifest.deleted', 'oci_policy.changed')`).Scan(&audited); err != nil || audited != 6 {
 		t.Fatalf("management actions audited: %d %v", audited, err)
 	}
 
@@ -503,6 +524,20 @@ func exerciseOCIReview(t *testing.T, ctx context.Context, db *sql.DB, driver con
 	}
 	if err := service.DecideReview(ctx, owner, workspace.ID, repository.ID, reviews[0].ID, true); !errors.Is(err, oci.ErrSelfReview) {
 		t.Fatalf("submitter approved their own push: %v", err)
+	}
+	placeholder := "?"
+	if driver == config.Postgres {
+		placeholder = "$1"
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE registry_oci_reviews SET scim_invalidated = 1 WHERE review_id = `+placeholder, reviews[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.PutManifest(ctx, writer, workspace.ID, repository.ID, "app", "v1", oci.MediaTypeOCIManifest, manifest); !errors.Is(err, oci.ErrReviewPending) {
+		t.Fatalf("resubmit of a SCIM-invalidated review: %v", err)
+	}
+	var stillInvalidated int
+	if err := db.QueryRowContext(ctx, `SELECT scim_invalidated FROM registry_oci_reviews WHERE review_id = `+placeholder, reviews[0].ID).Scan(&stillInvalidated); err != nil || stillInvalidated != 0 {
+		t.Fatalf("SCIM-invalidated review was not reopened: invalidated=%d err=%v", stillInvalidated, err)
 	}
 	limit := int64(len(configBlob) + len(layer) + len(manifest))
 	if _, err := repos.SetLogicalQuotaPolicy(ctx, owner, workspace.ID, repository.ID, 0, &limit); err != nil {

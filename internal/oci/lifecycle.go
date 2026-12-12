@@ -2,7 +2,9 @@ package oci
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"strings"
 	"time"
@@ -184,7 +186,7 @@ func (s *Service) DeleteTag(ctx context.Context, actor, workspace, repository, i
 		} else if removed == 0 {
 			return ErrTagUnknown
 		}
-		return repositories.RecordAudit(ctx, tx, s.driver, user, "oci_tag.deleted", "oci_tag", repository+"/"+image+":"+tag)
+		return repositories.RecordAudit(ctx, tx, s.driver, user, "oci_tag.deleted", "oci_tag", auditTagTarget(repository, image, tag))
 	})
 }
 
@@ -229,6 +231,20 @@ func (s *Service) DeleteManifest(ctx context.Context, actor, workspace, reposito
 		return repositories.RecordAudit(ctx, tx, s.driver, user, "oci_manifest.deleted", "oci_manifest", repository+"@"+digest)
 	})
 	return removedTags, err
+}
+
+// auditTagTarget names one tag inside registry_audit_events.target_id, which
+// rejects values longer than 256 characters. A repository id, a 180-byte
+// image name and a 128-byte tag together reach 346 characters and would roll
+// the delete back. The readable form is kept when it fits; otherwise the
+// image and tag are stored as a digest under the repository id.
+func auditTagTarget(repository, image, tag string) string {
+	readable := repository + "/" + image + ":" + tag
+	if len(readable) <= 256 {
+		return readable
+	}
+	sum := sha256.Sum256([]byte(image + "\x00" + tag))
+	return repository + "/" + hex.EncodeToString(sum[:])
 }
 
 // CollectUnreferencedBlobs drops blob membership that no manifest of the same

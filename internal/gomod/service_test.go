@@ -119,7 +119,11 @@ func (s corruptReadback) Open(ctx context.Context, key storage.ObjectKey) (io.Re
 }
 
 func TestSQLiteModulePublicationAndAuthorization(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	// Idle runs finish near 12s. Under -race, with the rest of the release
+	// gate on the same machine, migration and publication have exceeded this
+	// 30s budget and failed before any assertion. The checks below are the
+	// same; the budget is what changed.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	root := t.TempDir()
 	cfg := config.Config{DataDir: filepath.Join(root, "data"), DatabaseDriver: config.SQLite, DatabaseDSN: filepath.Join(root, "data", "registry.sqlite"), DatabaseMaxOpenConns: 4}

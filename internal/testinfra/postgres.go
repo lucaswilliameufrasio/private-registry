@@ -92,6 +92,32 @@ func StartPostgres(ctx context.Context) (*Postgres, error) {
 		return nil, err
 	}
 
+	// A loaded rootless daemon has rejected one docker run in a fraction of a
+	// second while the rest of the same package started PostgreSQL. Retry the
+	// start while the caller's deadline still has time. A cancelled context
+	// is not retried.
+	var lastErr error
+	for attempt := 1; attempt <= 3; attempt++ {
+		fixture, err := startPostgresOnce(ctx)
+		if err == nil {
+			return fixture, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil || attempt == 3 {
+			return nil, err
+		}
+		timer := time.NewTimer(time.Duration(attempt) * 200 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return nil, lastErr
+}
+
+func startPostgresOnce(ctx context.Context) (*Postgres, error) {
 	var suffix [12]byte
 	if _, err := rand.Read(suffix[:]); err != nil {
 		return nil, errors.New("generate isolated PostgreSQL fixture identity")
@@ -115,6 +141,11 @@ func StartPostgres(ctx context.Context) (*Postgres, error) {
 		"--env", "POSTGRES_HOST_AUTH_METHOD=trust", PostgresImage).CombinedOutput()
 	fixture.containerID = returnedContainerID(string(output))
 	if err != nil {
+		if fixture.containerID == "" {
+			removeCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			_, _ = exec.CommandContext(removeCtx, "docker", "rm", "--force", "--volumes", name).CombinedOutput()
+			cancel()
+		}
 		cleanupErr := fixture.Stop()
 		return nil, errors.Join(fmt.Errorf("start isolated PostgreSQL: %w", safeDockerError(output)), cleanupErr)
 	}

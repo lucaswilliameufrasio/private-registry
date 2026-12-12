@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -329,6 +330,12 @@ func Restore(ctx context.Context, options RestoreOptions) (RestoreReport, error)
 		if err := os.Link(stage, options.SQLite); err != nil {
 			return report, errors.New("restored database could not be put in place; nothing was overwritten")
 		}
+		// The file data is already durable. The directory entry is not, until
+		// the directory itself is synced. A crash before that can lose
+		// registry.sqlite even though Restore returned.
+		if err := syncRestoredDirectory(directory); err != nil {
+			return report, err
+		}
 	case config.Postgres:
 		if options.PgRestore == "" {
 			options.PgRestore = "pg_restore"
@@ -644,6 +651,21 @@ func copyFile(source, destination string) error {
 	if err := errors.Join(copyErr, output.Sync(), output.Close()); err != nil {
 		_ = os.Remove(destination)
 		return errors.New("restored database could not be staged")
+	}
+	return nil
+}
+
+func syncRestoredDirectory(path string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	directory, err := os.Open(path)
+	if err != nil {
+		return errors.New("restored database directory could not be opened")
+	}
+	defer directory.Close()
+	if err := directory.Sync(); err != nil {
+		return errors.New("restored database directory could not be synchronized")
 	}
 	return nil
 }

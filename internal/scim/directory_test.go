@@ -26,7 +26,10 @@ import (
 )
 
 func TestSCIMSQLite(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	// The directory exercise includes a full schema migration. Thirty seconds
+	// is enough alone; `go test -race ./...` runs packages in parallel and
+	// this context expired at the deadline before the assertions.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0o700); err != nil {

@@ -693,7 +693,13 @@ func (s *Service) audit(ctx context.Context, tx *sql.Tx, user, repository, image
 	if err != nil {
 		return ErrUnavailable
 	}
+	// repository, image and digest together can exceed the 256-character audit
+	// limit (a 180-byte image name already does). Keep the image when it
+	// fits; otherwise identify the manifest by repository and digest.
 	target := repository + "/" + image + "@" + digest
+	if len(target) > 256 {
+		target = repository + "@" + digest
+	}
 	query := `INSERT INTO registry_audit_events (event_id, actor_user_id, actor_type, actor_label, action, target_type, target_id, outcome, occurred_at) VALUES (` + s.bind(1) + `, ` + s.bind(2) + `, 'user', NULL, 'oci_manifest.published', 'oci_manifest', ` + s.bind(3) + `, 'succeeded', ` + s.bind(4) + `)`
 	if _, err := tx.ExecContext(ctx, query, eventID.String(), user, target, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 		return ErrUnavailable

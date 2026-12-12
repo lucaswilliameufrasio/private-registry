@@ -46,13 +46,29 @@ func (s *Service) queueReview(ctx context.Context, tx *sql.Tx, user, workspace, 
 	if tag != "" {
 		tagValue = tag
 	}
-	var exists bool
-	query := `SELECT EXISTS (SELECT 1 FROM registry_oci_reviews WHERE repository_id = ` + s.bind(1) + ` AND digest = ` + s.bind(2) + ` AND image_name = ` + s.bind(3) + ` AND COALESCE(tag, '') = ` + s.bind(4) + ` AND status = 'pending')`
-	if err := tx.QueryRowContext(ctx, query, repository, digest, image, tag).Scan(&exists); err != nil {
+	var reviewID string
+	var invalidated int
+	query := `SELECT review_id, scim_invalidated FROM registry_oci_reviews WHERE repository_id = ` + s.bind(1) + ` AND digest = ` + s.bind(2) + ` AND image_name = ` + s.bind(3) + ` AND COALESCE(tag, '') = ` + s.bind(4) + ` AND status = 'pending'`
+	err := tx.QueryRowContext(ctx, query, repository, digest, image, tag).Scan(&reviewID, &invalidated)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return ErrUnavailable
 	}
-	if exists {
+	if err == nil && invalidated == 0 {
 		return nil
+	}
+	if err == nil {
+		// Suspension leaves the pending row in place with scim_invalidated
+		// set, and approval then returns ErrReviewStale forever. A later push
+		// of the same manifest reopens that row for the current publisher.
+		result, updateErr := tx.ExecContext(ctx, `UPDATE registry_oci_reviews SET media_type = `+s.bind(1)+`, content = `+s.bind(2)+`, submitted_by = `+s.bind(3)+`, submitted_at_ms = `+s.bind(4)+`, scim_invalidated = 0 WHERE review_id = `+s.bind(5)+` AND status = 'pending' AND scim_invalidated <> 0`, mediaType, body, user, time.Now().UTC().UnixMilli(), reviewID)
+		if updateErr != nil {
+			return ErrUnavailable
+		}
+		changed, rowsErr := result.RowsAffected()
+		if rowsErr != nil || changed != 1 {
+			return ErrUnavailable
+		}
+		return repositories.RecordAudit(ctx, tx, s.driver, user, "oci_review.submitted", "oci_review", reviewID)
 	}
 	// The pending document counts against quota like a published one, so a
 	// review queue cannot be used to store unlimited content.
