@@ -11,11 +11,15 @@ import (
 
 func TestObservedRootlessCollisionClassification(t *testing.T) {
 	observed := "error while calling RootlessKit PortManager.AddPort(): listen tcp4 127.0.0.1:32812: bind: address already in use"
-	if !bindCollision(observed) {
+	if !transientStartFailure(observed) {
 		t.Fatal("observed rootless collision not recognized")
 	}
-	for _, other := range []string{"permission denied", "image absent", "connection refused", "name already in use by container", "bind: address already in use", "RootlessKit PortManager.AddPort(): canceled"} {
-		if bindCollision(other) {
+	overlay := `docker: Error response from daemon: failed to mount /home/u/.local/share/docker/rootfs/overlayfs/abc: mount source: "overlay", target: "/x", fstype: overlay, flags: 0, data: "workdir=/w", err: device or resource busy`
+	if !transientStartFailure(overlay) {
+		t.Fatal("observed overlay mount busy failure not recognized")
+	}
+	for _, other := range []string{"permission denied", "image absent", "connection refused", "name already in use by container", "bind: address already in use", "RootlessKit PortManager.AddPort(): canceled", "failed to mount: permission denied", "device or resource busy"} {
+		if transientStartFailure(other) {
 			t.Fatalf("unrelated failure would be retried: %s", other)
 		}
 	}
