@@ -16,9 +16,15 @@ import (
 	"private-registry/internal/database"
 )
 
+// migrationTestBudget bounds every SQLite migration exercise in this file.
+// Applying all 52 migrations takes a few seconds idle, but more than ten
+// under -race with the rest of the gate on the same machine. The budget is
+// the only thing that changed; the assertions are the same.
+const migrationTestBudget = time.Minute
+
 func TestMigrateSQLiteIsRepeatableAndPersistsInstallationIdentity(t *testing.T) {
 	cfg := sqliteConfig(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), migrationTestBudget)
 	t.Cleanup(cancel)
 	db, err := database.Open(ctx, cfg)
 	if err != nil {
@@ -98,7 +104,7 @@ func TestMigrateSQLiteIsRepeatableAndPersistsInstallationIdentity(t *testing.T) 
 
 func TestMigrateRejectsChangedMigrationAndMissingAppliedChecksum(t *testing.T) {
 	cfg := sqliteConfig(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), migrationTestBudget)
 	t.Cleanup(cancel)
 	db, err := database.Open(ctx, cfg)
 	if err != nil {
@@ -123,7 +129,7 @@ func TestMigrateRejectsChangedMigrationAndMissingAppliedChecksum(t *testing.T) {
 
 func TestMigrateRecordsTransactionalFailure(t *testing.T) {
 	cfg := sqliteConfig(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), migrationTestBudget)
 	t.Cleanup(cancel)
 	db, err := database.Open(ctx, cfg)
 	if err != nil {
@@ -168,7 +174,7 @@ func TestMigrateRecordsTransactionalFailure(t *testing.T) {
 
 func TestMigrateReconcilesAttemptInterruptedAfterCommit(t *testing.T) {
 	cfg := sqliteConfig(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), migrationTestBudget)
 	t.Cleanup(cancel)
 	db, err := database.Open(ctx, cfg)
 	if err != nil {
@@ -199,7 +205,7 @@ func TestMigrateReconcilesAttemptInterruptedAfterCommit(t *testing.T) {
 
 func TestMigrateSerializesConcurrentSQLiteCallers(t *testing.T) {
 	cfg := sqliteConfig(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), migrationTestBudget)
 	t.Cleanup(cancel)
 	firstDB, err := database.Open(ctx, cfg)
 	if err != nil {
@@ -240,7 +246,7 @@ func TestMigrateSerializesConcurrentSQLiteCallers(t *testing.T) {
 
 func TestSQLiteUpgradePreservesExistingGenericRepository(t *testing.T) {
 	cfg := sqliteConfig(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), migrationTestBudget)
 	t.Cleanup(cancel)
 	db, err := database.Open(ctx, cfg)
 	if err != nil {
