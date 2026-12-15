@@ -33,7 +33,7 @@ func (f *Floci) Stop() error {
 	return nil
 }
 
-// StartFloci retries ONLY the observed rootless host-bind collision, at most
+// StartFloci retries ONLY the observed transient rootless failures, at most
 // three times. docker run can create a container before networking fails;
 // its exact returned ID is cleaned before retry. No other containers are swept.
 func StartFloci(ctx context.Context) (*Floci, error) {
@@ -54,7 +54,7 @@ func StartFloci(ctx context.Context) (*Floci, error) {
 		if err != nil {
 			owned := fixture.id != ""
 			cleanupErr := fixture.Stop()
-			if !owned || cleanupErr != nil || ctx.Err() != nil || !bindCollision(string(output)) || attempt == 3 {
+			if !owned || cleanupErr != nil || ctx.Err() != nil || !transientStartFailure(string(output)) || attempt == 3 {
 				return nil, errors.Join(fmt.Errorf("start Floci: %w: %s", err, output), cleanupErr, ctx.Err())
 			}
 			continue
@@ -72,8 +72,13 @@ func StartFloci(ctx context.Context) (*Floci, error) {
 	return nil, errors.New("fixture startup attempts exhausted")
 }
 
-func bindCollision(output string) bool {
-	return strings.Contains(output, "RootlessKit PortManager.AddPort()") && strings.Contains(output, "bind: address already in use")
+// transientStartFailure matches the two rootless-daemon failures seen under
+// load: a host-port bind collision and an overlay rootfs mount that the
+// daemon reports as busy. Both leave the container owned and removable.
+func transientStartFailure(output string) bool {
+	bind := strings.Contains(output, "RootlessKit PortManager.AddPort()") && strings.Contains(output, "bind: address already in use")
+	overlay := strings.Contains(output, "failed to mount") && strings.Contains(output, "fstype: overlay") && strings.Contains(output, "device or resource busy")
+	return bind || overlay
 }
 
 func returnedContainerID(output string) string {

@@ -21,13 +21,18 @@ import (
 // KnownSchemaVersion is the newest schema whose object references this
 // package knows. A newer schema may reference objects from tables listed
 // nowhere here, so collection refuses to run against it.
-const KnownSchemaVersion = 48
+const KnownSchemaVersion = 52 // v49–v52 add Hex, SCIM, object runs and OCI referrers; only Hex stores objects.
 
 // referenceQueries list every column that can name a stored object. Rows are
 // counted whatever their state: an object referenced by an expired upload or a
 // rejected review is kept, which wastes space but never loses data. Backups use
 // this complete set.
+// A storing reservation has no verified object. An interrupted PUT may leave
+// an orphan, which is eligible for offline collection after the usual grace.
+const hexReferenceQuery = `SELECT workspace_id, tarball_sha256 FROM registry_hex_releases WHERE status <> 'storing'`
+
 var referenceQueries = []string{
+	hexReferenceQuery,
 	`SELECT workspace_id, sha256 FROM registry_generic_artifact_files`,
 	`SELECT workspace_id, object_sha256 FROM registry_generic_upload_sessions WHERE object_sha256 IS NOT NULL`,
 	`SELECT workspace_id, expected_sha256 FROM registry_generic_upload_sessions`,
@@ -111,6 +116,7 @@ func failedReferenceQueries(cutoff time.Time, driver config.DatabaseDriver) []re
 // window closes, collection reclaims their objects, so a backup that still
 // demanded them could never complete. This is what a backup has to contain.
 var requiredQueries = []string{
+	hexReferenceQuery,
 	`SELECT workspace_id, sha256 FROM registry_generic_artifact_files`,
 	`SELECT workspace_id, object_sha256 FROM registry_generic_upload_sessions WHERE object_sha256 IS NOT NULL AND status IN ('uploaded', 'published') AND recovery_invalidated = 0`,
 	`SELECT workspace_id, zip_sha256 FROM registry_go_module_versions`,
@@ -246,6 +252,13 @@ type CollectionReport struct {
 // than grace. With apply false it only reports. The grace period covers clock
 // skew and objects written just before serve stopped.
 func Collect(ctx context.Context, db *sql.DB, driver config.DatabaseDriver, store storage.Driver, now time.Time, grace time.Duration, apply bool) (CollectionReport, error) {
+	return collectWithHook(ctx, db, driver, store, now, grace, apply, nil)
+}
+
+// collectWithHook is Collect with a callback that runs once, immediately before
+// the first deletion. SQLite with S3 uses it to persist the local reservation
+// under the same locks that protect the walk.
+func collectWithHook(ctx context.Context, db *sql.DB, driver config.DatabaseDriver, store storage.Driver, now time.Time, grace time.Duration, apply bool, beforeDelete func() error) (CollectionReport, error) {
 	if grace < time.Hour {
 		return CollectionReport{}, errors.New("object collection grace must be at least one hour")
 	}
@@ -273,6 +286,12 @@ func Collect(ctx context.Context, db *sql.DB, driver config.DatabaseDriver, stor
 		report.UnrefBytes += object.Size
 		if !apply {
 			return nil
+		}
+		if beforeDelete != nil {
+			if err := beforeDelete(); err != nil {
+				return err
+			}
+			beforeDelete = nil
 		}
 		if err := store.Delete(ctx, object.Key); err != nil {
 			if len(report.FirstFailures) < 10 {

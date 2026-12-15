@@ -105,7 +105,7 @@ func recipientFingerprint(recipient age.Recipient) (string, error) {
 		return "", errors.New("backup recipient is required")
 	}
 	text := strings.TrimSpace(fmt.Sprint(recipient))
-	if !strings.HasPrefix(text, "age1") || len(text) > 128 {
+	if !strings.HasPrefix(text, "age1") {
 		return "", errors.New("backup recipient does not expose a stable age fingerprint")
 	}
 	sum := sha256.Sum256([]byte(text))
@@ -223,6 +223,9 @@ func Run(ctx context.Context, options Options) (Report, error) {
 	}
 	if info, err := os.Lstat(options.Staging); err != nil || !info.IsDir() || info.Mode().Perm()&0o077 != 0 {
 		return Report{}, errors.New("backup staging directory must be private")
+	}
+	if err := removeStaleStaging(options.Staging); err != nil {
+		return Report{}, err
 	}
 	now := options.Now
 	if now.IsZero() {
@@ -490,8 +493,9 @@ var postgresParameters = map[string]string{
 }
 
 // postgresEnvironment turns the registry's DSN into libpq environment
-// variables, so the password never appears in a process listing. Parameters
-// it does not know are refused rather than silently dropped.
+// variables, so the password is not part of the command line. The same user
+// and root can still read it from the process environment. Parameters it
+// does not know are refused rather than silently dropped.
 func postgresEnvironment(dsn string) ([]string, error) {
 	values := make(map[string]string)
 	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
@@ -561,8 +565,9 @@ func postgresDatabaseName(dsn string) (string, error) {
 // environment, never on the command line.
 func postgresTool(ctx context.Context, executable, dsn string, stdout io.Writer, stdin io.Reader, args ...string) error {
 	command := exec.CommandContext(ctx, executable, args...)
-	// libpq reads the connection string from PGDATABASE when it is a
-	// conninfo string, which keeps passwords out of the process list.
+	// libpq reads the connection from the environment, which keeps passwords
+	// out of the command line. The process environment stays readable by the
+	// same user and by root.
 	command.Env = []string{"PATH=" + os.Getenv("PATH"), "PGCONNECT_TIMEOUT=30"}
 	if dsn != "" {
 		environment, err := postgresEnvironment(dsn)
@@ -896,6 +901,40 @@ func (w *limitedWriter) Write(data []byte) (int, error) {
 	}
 	w.remaining -= int64(len(data))
 	return w.writer.Write(data)
+}
+
+// removeStaleStaging drops dumps this process names and that a crashed run
+// left behind. Other names in the directory are left for the operator.
+func removeStaleStaging(staging string) error {
+	entries, err := os.ReadDir(staging)
+	if err != nil {
+		return errors.New("backup staging directory could not be read")
+	}
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() {
+			continue
+		}
+		if !staleStagingName(entry.Name()) {
+			continue
+		}
+		if err := os.Remove(filepath.Join(staging, entry.Name())); err != nil {
+			return errors.New("stale backup staging file could not be removed")
+		}
+	}
+	return nil
+}
+
+func staleStagingName(name string) bool {
+	if strings.HasPrefix(name, "object-") && strings.HasSuffix(name, ".age") {
+		return true
+	}
+	if !strings.HasPrefix(name, "database-") {
+		return false
+	}
+	if strings.HasSuffix(name, ".dump") || strings.HasSuffix(name, ".age") || strings.Contains(name, ".dump-") {
+		return true
+	}
+	return false
 }
 
 // removeDatabaseFiles removes a staged SQLite file and any sidecar a reader

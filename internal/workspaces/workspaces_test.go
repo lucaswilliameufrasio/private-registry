@@ -437,7 +437,10 @@ func TestExternalIdentityUniquenessUsesStableProviderSubjectNotEmail(t *testing.
 
 func openSQLite(t *testing.T) (context.Context, *sql.DB, config.Config) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	// Applying every migration fits in 15s when the machine is idle. The race
+	// gate cancelled migration 46 with this same deadline while the host was
+	// busy, before the uniqueness assertions ran.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	t.Cleanup(cancel)
 	cfg := sqliteConfig(t)
 	db, err := database.Open(ctx, cfg)

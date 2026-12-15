@@ -195,6 +195,44 @@ func exerciseOCILifecycle(t *testing.T, ctx context.Context, db *sql.DB, driver 
 		t.Fatal(err)
 	}
 
+	destination, err := repos.CreateWithFormat(ctx, owner, workspace.ID, "mounted", "Mounted", repositories.FormatOCI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repos.GrantRepositoryRole(ctx, owner, workspace.ID, destination.ID, owner, repositories.GrantPublisher); err != nil {
+		t.Fatal(err)
+	}
+	destToken, err := repos.IssueOCIWriteToken(ctx, owner, workspace.ID, destination.ID, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	destWriter, err := service.Authorize(ctx, destToken.Bearer, workspace.ID, destination.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mount := func(digest string) (bool, error) {
+		return service.MountBlob(ctx, destWriter, workspace.ID, destination.ID, repository.ID, digest)
+	}
+	destManifest := manifestFor(configBlob, layerA)
+	destLimit := int64(len(layerA) + len(configBlob) + len(destManifest))
+	if _, err := repos.SetLogicalQuotaPolicy(ctx, owner, workspace.ID, destination.ID, 0, &destLimit); err != nil {
+		t.Fatal(err)
+	}
+	for _, content := range [][]byte{layerA, layerA, configBlob} {
+		if mounted, err := mount(digestOf(content)); !mounted || err != nil {
+			t.Fatalf("mount within quota: mounted=%v err=%v", mounted, err)
+		}
+	}
+	if mounted, err := mount(digestOf(layerB)); mounted || !errors.Is(err, oci.ErrQuota) {
+		t.Fatalf("mount beyond quota: mounted=%v err=%v", mounted, err)
+	}
+	if _, err := service.StatBlob(ctx, destination.ID, digestOf(layerB)); !errors.Is(err, oci.ErrBlobUnknown) {
+		t.Fatalf("quota-denied mount became visible: %v", err)
+	}
+	if _, err := service.PutManifest(ctx, destWriter, workspace.ID, destination.ID, "app", "v1", oci.MediaTypeOCIManifest, destManifest); err != nil {
+		t.Fatalf("publish with mounted blobs at the exact quota: %v", err)
+	}
+
 	// Immutable tags: off by default, then a moved tag is refused while the
 	// same digest may be pushed again.
 	first := manifestFor(configBlob, layerA)
@@ -237,6 +275,27 @@ func exerciseOCILifecycle(t *testing.T, ctx context.Context, db *sql.DB, driver 
 	if err := service.DeleteTag(ctx, owner, workspace.ID, repository.ID, "app", "v2"); err != nil {
 		t.Fatal(err)
 	}
+	// repository (36) + image (180) + tag (128) plus separators is 346
+	// characters, past the audit target_id limit of 256. The delete must
+	// still commit and record an audit row that fits.
+	longImage := strings.Repeat("a", 180)
+	longTag := strings.Repeat("b", 128)
+	if _, err := service.PutManifest(ctx, writer, workspace.ID, repository.ID, longImage, longTag, oci.MediaTypeOCIManifest, first); err != nil {
+		t.Fatalf("publish a long image and tag: %v", err)
+	}
+	if err := service.DeleteTag(ctx, owner, workspace.ID, repository.ID, longImage, longTag); err != nil {
+		t.Fatalf("delete a long image and tag: %v", err)
+	}
+	if _, err := service.GetManifest(ctx, repository.ID, longImage, longTag); !errors.Is(err, oci.ErrManifestUnknown) {
+		t.Fatalf("long tag still resolves: %v", err)
+	}
+	var longAudit string
+	if err := db.QueryRowContext(ctx, `SELECT target_id FROM registry_audit_events WHERE action = 'oci_tag.deleted' AND target_id NOT LIKE '%/app:%' ORDER BY occurred_at DESC LIMIT 1`).Scan(&longAudit); err != nil {
+		t.Fatalf("long tag audit: %v", err)
+	}
+	if len(longAudit) < 1 || len(longAudit) > 256 || !strings.HasPrefix(longAudit, repository.ID+"/") {
+		t.Fatalf("long tag audit target = %q (%d bytes)", longAudit, len(longAudit))
+	}
 	if _, err := service.GetManifest(ctx, repository.ID, "app", "v2"); !errors.Is(err, oci.ErrManifestUnknown) {
 		t.Fatalf("deleted tag still resolves: %v", err)
 	}
@@ -247,6 +306,12 @@ func exerciseOCILifecycle(t *testing.T, ctx context.Context, db *sql.DB, driver 
 	// A manifest listed by an index cannot be deleted until the index is.
 	index := []byte(fmt.Sprintf(`{"schemaVersion":2,"mediaType":"%s","manifests":[{"mediaType":"%s","digest":"%s","size":%d}]}`, oci.MediaTypeOCIIndex, oci.MediaTypeOCIManifest, firstDigest, len(first)))
 	indexDigest, err := service.PutManifest(ctx, writer, workspace.ID, repository.ID, "app", "multi", oci.MediaTypeOCIIndex, index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	referrer := fmt.Appendf(nil, `{"schemaVersion":2,"manifests":[],"subject":{"mediaType":%q,"digest":%q,"size":%d}}`,
+		oci.MediaTypeOCIManifest, firstDigest, len(first))
+	refDigest, err := service.PutManifest(ctx, writer, workspace.ID, repository.ID, "app", digestOf(referrer), oci.MediaTypeOCIIndex, referrer)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -265,8 +330,17 @@ func exerciseOCILifecycle(t *testing.T, ctx context.Context, db *sql.DB, driver 
 	if _, err := service.DeleteManifest(ctx, owner, workspace.ID, repository.ID, firstDigest); !errors.Is(err, oci.ErrManifestUnknown) {
 		t.Fatalf("second delete: %v", err)
 	}
+	if refs, _, err := service.ListReferrers(ctx, repository.ID, firstDigest, "", "", 1); err != nil || len(refs) != 1 || refs[0].Digest != refDigest {
+		t.Fatalf("deleting subject removed its weak association: %+v %v", refs, err)
+	}
+	if _, err := service.DeleteManifest(ctx, owner, workspace.ID, repository.ID, refDigest); err != nil {
+		t.Fatal(err)
+	}
+	if refs, _, err := service.ListReferrers(ctx, repository.ID, firstDigest, "", "", 1); err != nil || len(refs) != 0 {
+		t.Fatalf("deleted referrer remains discoverable: %+v %v", refs, err)
+	}
 	var audited int
-	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM registry_audit_events WHERE action IN ('oci_tag.deleted', 'oci_manifest.deleted', 'oci_policy.changed')`).Scan(&audited); err != nil || audited != 4 {
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM registry_audit_events WHERE action IN ('oci_tag.deleted', 'oci_manifest.deleted', 'oci_policy.changed')`).Scan(&audited); err != nil || audited != 6 {
 		t.Fatalf("management actions audited: %d %v", audited, err)
 	}
 
@@ -283,6 +357,11 @@ func exerciseOCILifecycle(t *testing.T, ctx context.Context, db *sql.DB, driver 
 	}
 	if _, err := service.StatBlob(ctx, repository.ID, digestOf(layerA)); !errors.Is(err, oci.ErrBlobUnknown) {
 		t.Fatalf("collected blob still visible: %v", err)
+	}
+	if reader, _, err := service.OpenBlob(ctx, workspace.ID, destination.ID, digestOf(layerA)); err != nil {
+		t.Fatalf("mounted blob disappeared with source membership: %v", err)
+	} else {
+		_ = reader.Close()
 	}
 	for _, kept := range [][]byte{layerB, configBlob} {
 		if _, err := service.StatBlob(ctx, repository.ID, digestOf(kept)); err != nil {
@@ -395,6 +474,8 @@ func exerciseOCIReview(t *testing.T, ctx context.Context, db *sql.DB, driver con
 	push(configBlob)
 	layerDigest := push(layer)
 	manifest := manifestFor(configBlob, layer)
+	subject := digestOf([]byte("subject not published yet"))
+	manifest = append(manifest[:len(manifest)-1], fmt.Appendf(nil, `,"subject":{"mediaType":%q,"digest":%q,"size":25}}`, oci.MediaTypeOCIManifest, subject)...)
 	if _, err := service.PutManifest(ctx, writer, workspace.ID, repository.ID, "app", "v1", oci.MediaTypeOCIManifest, manifest); !errors.Is(err, oci.ErrReviewPending) {
 		t.Fatalf("push under review: %v", err)
 	}
@@ -403,6 +484,9 @@ func exerciseOCIReview(t *testing.T, ctx context.Context, db *sql.DB, driver con
 	}
 	if _, err := service.GetManifest(ctx, repository.ID, "app", "v1"); !errors.Is(err, oci.ErrManifestUnknown) {
 		t.Fatalf("pending manifest is visible: %v", err)
+	}
+	if refs, _, err := service.ListReferrers(ctx, repository.ID, subject, "", "", 1); err != nil || len(refs) != 0 {
+		t.Fatalf("pending referrer is visible: %+v %v", refs, err)
 	}
 	// The layer was uploaded but is not readable by digest until published.
 	if _, err := service.StatReadableBlob(ctx, workspace.ID, repository.ID, layerDigest); !errors.Is(err, oci.ErrBlobUnknown) {
@@ -441,8 +525,32 @@ func exerciseOCIReview(t *testing.T, ctx context.Context, db *sql.DB, driver con
 	if err := service.DecideReview(ctx, owner, workspace.ID, repository.ID, reviews[0].ID, true); !errors.Is(err, oci.ErrSelfReview) {
 		t.Fatalf("submitter approved their own push: %v", err)
 	}
+	placeholder := "?"
+	if driver == config.Postgres {
+		placeholder = "$1"
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE registry_oci_reviews SET scim_invalidated = 1 WHERE review_id = `+placeholder, reviews[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.PutManifest(ctx, writer, workspace.ID, repository.ID, "app", "v1", oci.MediaTypeOCIManifest, manifest); !errors.Is(err, oci.ErrReviewPending) {
+		t.Fatalf("resubmit of a SCIM-invalidated review: %v", err)
+	}
+	var stillInvalidated int
+	if err := db.QueryRowContext(ctx, `SELECT scim_invalidated FROM registry_oci_reviews WHERE review_id = `+placeholder, reviews[0].ID).Scan(&stillInvalidated); err != nil || stillInvalidated != 0 {
+		t.Fatalf("SCIM-invalidated review was not reopened: invalidated=%d err=%v", stillInvalidated, err)
+	}
+	limit := int64(len(configBlob) + len(layer) + len(manifest))
+	if _, err := repos.SetLogicalQuotaPolicy(ctx, owner, workspace.ID, repository.ID, 0, &limit); err != nil {
+		t.Fatal(err)
+	}
 	if err := service.DecideReview(ctx, reviewer.String(), workspace.ID, repository.ID, reviews[0].ID, true); err != nil {
-		t.Fatalf("approve: %v", err)
+		t.Fatalf("approve at exact quota: %v", err)
+	}
+	if _, err := repos.SetLogicalQuotaPolicy(ctx, owner, workspace.ID, repository.ID, 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	if refs, _, err := service.ListReferrers(ctx, repository.ID, subject, "application/vnd.oci.image.config.v1+json", "", 1); err != nil || len(refs) != 1 || refs[0].Digest != digestOf(manifest) {
+		t.Fatalf("approved referrer not discoverable by config media type: %+v %v", refs, err)
 	}
 	if got, err := service.GetManifest(ctx, repository.ID, "app", "v1"); err != nil || !bytes.Equal(got.Content, manifest) {
 		t.Fatalf("approved manifest not published: %v", err)

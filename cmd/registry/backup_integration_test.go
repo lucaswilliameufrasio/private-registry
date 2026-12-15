@@ -92,7 +92,7 @@ func TestBackupAndRestoreThroughCommands(t *testing.T) {
 	if err := os.Mkdir(secretsDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	identity, err := age.GenerateX25519Identity()
+	identity, err := age.GenerateHybridIdentity()
 	if err != nil {
 		t.Fatal(err)
 	}

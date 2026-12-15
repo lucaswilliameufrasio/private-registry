@@ -16,9 +16,15 @@ import (
 	"private-registry/internal/database"
 )
 
+// migrationTestBudget bounds every SQLite migration exercise in this file.
+// Applying all 52 migrations takes a few seconds idle, but more than ten
+// under -race with the rest of the gate on the same machine. The budget is
+// the only thing that changed; the assertions are the same.
+const migrationTestBudget = time.Minute
+
 func TestMigrateSQLiteIsRepeatableAndPersistsInstallationIdentity(t *testing.T) {
 	cfg := sqliteConfig(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), migrationTestBudget)
 	t.Cleanup(cancel)
 	db, err := database.Open(ctx, cfg)
 	if err != nil {
@@ -30,15 +36,15 @@ func TestMigrateSQLiteIsRepeatableAndPersistsInstallationIdentity(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(first.AppliedVersions) != 48 {
+	if len(first.AppliedVersions) != 52 {
 		t.Fatalf("unexpected first migration report: %+v", first)
 	}
 	for index, version := range first.AppliedVersions {
 		if version != int64(index+1) {
-			t.Fatalf("migration %d at position %d; want sequential versions 1–48", version, index)
+			t.Fatalf("migration %d at position %d; want sequential versions 1–52", version, index)
 		}
 	}
-	if first.CurrentVersion != 48 || first.TargetVersion != 48 {
+	if first.CurrentVersion != 52 || first.TargetVersion != 52 {
 		t.Fatalf("unexpected migrated version: %+v", first)
 	}
 	parsedID, err := uuid.Parse(first.InstallationID)
@@ -61,14 +67,14 @@ func TestMigrateSQLiteIsRepeatableAndPersistsInstallationIdentity(t *testing.T) 
 	if err := db.QueryRowContext(ctx, "SELECT count(*) FROM registry_migration_attempts WHERE status = 'succeeded'").Scan(&succeeded); err != nil {
 		t.Fatal(err)
 	}
-	if succeeded != 48 {
+	if succeeded != 52 {
 		t.Fatalf("unexpected successful migration attempts: %d", succeeded)
 	}
 	var checksumCount int
 	if err := db.QueryRowContext(ctx, "SELECT count(*) FROM registry_migration_checksums").Scan(&checksumCount); err != nil {
 		t.Fatal(err)
 	}
-	if checksumCount != 48 {
+	if checksumCount != 52 {
 		t.Fatalf("unexpected migration checksum count: %d", checksumCount)
 	}
 	var credentialTableExists bool
@@ -98,7 +104,7 @@ func TestMigrateSQLiteIsRepeatableAndPersistsInstallationIdentity(t *testing.T) 
 
 func TestMigrateRejectsChangedMigrationAndMissingAppliedChecksum(t *testing.T) {
 	cfg := sqliteConfig(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), migrationTestBudget)
 	t.Cleanup(cancel)
 	db, err := database.Open(ctx, cfg)
 	if err != nil {
@@ -123,7 +129,7 @@ func TestMigrateRejectsChangedMigrationAndMissingAppliedChecksum(t *testing.T) {
 
 func TestMigrateRecordsTransactionalFailure(t *testing.T) {
 	cfg := sqliteConfig(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), migrationTestBudget)
 	t.Cleanup(cancel)
 	db, err := database.Open(ctx, cfg)
 	if err != nil {
@@ -168,7 +174,7 @@ func TestMigrateRecordsTransactionalFailure(t *testing.T) {
 
 func TestMigrateReconcilesAttemptInterruptedAfterCommit(t *testing.T) {
 	cfg := sqliteConfig(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), migrationTestBudget)
 	t.Cleanup(cancel)
 	db, err := database.Open(ctx, cfg)
 	if err != nil {
@@ -199,7 +205,7 @@ func TestMigrateReconcilesAttemptInterruptedAfterCommit(t *testing.T) {
 
 func TestMigrateSerializesConcurrentSQLiteCallers(t *testing.T) {
 	cfg := sqliteConfig(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), migrationTestBudget)
 	t.Cleanup(cancel)
 	firstDB, err := database.Open(ctx, cfg)
 	if err != nil {
@@ -240,7 +246,7 @@ func TestMigrateSerializesConcurrentSQLiteCallers(t *testing.T) {
 
 func TestSQLiteUpgradePreservesExistingGenericRepository(t *testing.T) {
 	cfg := sqliteConfig(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), migrationTestBudget)
 	t.Cleanup(cancel)
 	db, err := database.Open(ctx, cfg)
 	if err != nil {
@@ -317,6 +323,14 @@ func TestSQLiteUpgradePreservesExistingGenericRepository(t *testing.T) {
 	delete(old, "sql/sqlite/000048_job_dead_letter_code.sql")
 	delete(old, "sql/postgres/000047_email_failures.sql")
 	delete(old, "sql/postgres/000048_job_dead_letter_code.sql")
+	delete(old, "sql/sqlite/000049_hex_repository.sql")
+	delete(old, "sql/postgres/000049_hex_repository.sql")
+	delete(old, "sql/sqlite/000050_scim.sql")
+	delete(old, "sql/postgres/000050_scim.sql")
+	delete(old, "sql/sqlite/000051_object_operation_runs.sql")
+	delete(old, "sql/postgres/000051_object_operation_runs.sql")
+	delete(old, "sql/sqlite/000052_oci_referrers.sql")
+	delete(old, "sql/postgres/000052_oci_referrers.sql")
 	report, err := migrateWithFS(ctx, db, cfg, old)
 	if err != nil || report.CurrentVersion != 16 {
 		t.Fatalf("prepare v16 schema: report=%+v err=%v", report, err)
@@ -340,7 +354,7 @@ func TestSQLiteUpgradePreservesExistingGenericRepository(t *testing.T) {
 		t.Fatal(err)
 	}
 	report, err = Migrate(ctx, db, cfg)
-	if err != nil || report.CurrentVersion != 48 || len(report.AppliedVersions) != 32 || report.AppliedVersions[0] != 17 || report.AppliedVersions[1] != 18 || report.AppliedVersions[2] != 19 || report.AppliedVersions[3] != 20 || report.AppliedVersions[4] != 21 || report.AppliedVersions[5] != 22 || report.AppliedVersions[6] != 23 || report.AppliedVersions[7] != 24 || report.AppliedVersions[8] != 25 || report.AppliedVersions[9] != 26 || report.AppliedVersions[10] != 27 || report.AppliedVersions[11] != 28 || report.AppliedVersions[12] != 29 || report.AppliedVersions[13] != 30 || report.AppliedVersions[14] != 31 || report.AppliedVersions[15] != 32 || report.AppliedVersions[16] != 33 || report.AppliedVersions[17] != 34 || report.AppliedVersions[18] != 35 || report.AppliedVersions[19] != 36 || report.AppliedVersions[20] != 37 || report.AppliedVersions[21] != 38 || report.AppliedVersions[22] != 39 || report.AppliedVersions[23] != 40 || report.AppliedVersions[24] != 41 || report.AppliedVersions[25] != 42 || report.AppliedVersions[26] != 43 || report.AppliedVersions[27] != 44 || report.AppliedVersions[28] != 45 || report.AppliedVersions[29] != 46 || report.AppliedVersions[30] != 47 || report.AppliedVersions[31] != 48 {
+	if err != nil || report.CurrentVersion != 52 || len(report.AppliedVersions) != 36 || report.AppliedVersions[0] != 17 || report.AppliedVersions[1] != 18 || report.AppliedVersions[2] != 19 || report.AppliedVersions[3] != 20 || report.AppliedVersions[4] != 21 || report.AppliedVersions[5] != 22 || report.AppliedVersions[6] != 23 || report.AppliedVersions[7] != 24 || report.AppliedVersions[8] != 25 || report.AppliedVersions[9] != 26 || report.AppliedVersions[10] != 27 || report.AppliedVersions[11] != 28 || report.AppliedVersions[12] != 29 || report.AppliedVersions[13] != 30 || report.AppliedVersions[14] != 31 || report.AppliedVersions[15] != 32 || report.AppliedVersions[16] != 33 || report.AppliedVersions[17] != 34 || report.AppliedVersions[18] != 35 || report.AppliedVersions[19] != 36 || report.AppliedVersions[20] != 37 || report.AppliedVersions[21] != 38 || report.AppliedVersions[22] != 39 || report.AppliedVersions[23] != 40 || report.AppliedVersions[24] != 41 || report.AppliedVersions[25] != 42 || report.AppliedVersions[26] != 43 || report.AppliedVersions[27] != 44 || report.AppliedVersions[28] != 45 || report.AppliedVersions[29] != 46 || report.AppliedVersions[30] != 47 || report.AppliedVersions[31] != 48 || report.AppliedVersions[32] != 49 || report.AppliedVersions[33] != 50 || report.AppliedVersions[34] != 51 || report.AppliedVersions[35] != 52 {
 		t.Fatalf("upgrade to v30: report=%+v err=%v", report, err)
 	}
 	var format, retained, status, publishedAt string
@@ -381,7 +395,7 @@ func TestMigrateAllowsEditingPendingMigrationButNotApplied(t *testing.T) {
 	if err != nil {
 		t.Fatalf("edited pending migration was rejected: %v", err)
 	}
-	if upgraded.CurrentVersion != 48 {
+	if upgraded.CurrentVersion != 52 {
 		t.Fatalf("edited pending migration left schema at %d", upgraded.CurrentVersion)
 	}
 
@@ -483,6 +497,10 @@ func migrationFS(t *testing.T, path, contents string) fs.FS {
 		"sql/sqlite/000046_email_delivery.sql",
 		"sql/sqlite/000047_email_failures.sql",
 		"sql/sqlite/000048_job_dead_letter_code.sql",
+		"sql/sqlite/000049_hex_repository.sql",
+		"sql/sqlite/000050_scim.sql",
+		"sql/sqlite/000051_object_operation_runs.sql",
+		"sql/sqlite/000052_oci_referrers.sql",
 		"sql/postgres/000001_installation.sql",
 		"sql/postgres/000002_identity_workspaces.sql",
 		"sql/postgres/000003_local_bootstrap.sql",

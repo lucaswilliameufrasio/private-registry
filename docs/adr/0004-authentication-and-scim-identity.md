@@ -1,6 +1,6 @@
 # ADR 0004 — Identidade de login e provisionamento SCIM
 
-- **Status:** Contrato de identidade aceito; implementação, saúde/freshness e recuperação permanecem abertas
+- **Status:** Contrato de identidade aceito. A integração opt-in passou em [ensaio local com Authentik 2026.8.3](../authentik-scim.md), incluindo OIDC, sincronização e revogação. Os limites do ensaio e a configuração de reconciliação estão no guia.
 - **Data:** 2026-10-12
 
 ## Contexto
@@ -30,11 +30,11 @@ O spike 0.18 comprova uma configuração local real de Authentik 2026.8.3 com au
 
 ## Gaps e condições de aceite
 
-- O teste usa Authentik → target SCIM sintético, não o futuro endpoint/DB do registry nem autorização real.
+- A [integração SCIM](../authentik-scim.md) registra a estratégia de snapshots autoritativos, audiência do ensaio local e lacunas de aceitação. A full sync nativa do Authentik não renova o prazo.
 - É obrigatório definir e testar sinal confiável de freshness/falha sem usar ausência de eventos como heartbeat; status `info` não prova sync saudável.
 - Default de uma hora após falha comprovada deve bloquear só usuários gerenciados afetados, incluindo sessões/tokens/métodos alternativos; conta local de emergência, serviços independentes e conteúdo público continuam disponíveis.
 - Reconciliação bem-sucedida remove apenas bloqueios de indisponibilidade, respeita estado ativo/grants/policies atuais e não reativa sessões ou tokens revogados. Exceções temporárias exigem reautenticação, justificativa, expiração e auditoria.
-- Full sync Authentik 2026.8.3 terminou `done/info`, mas em um teste não enviou PUT/PATCH para corrigir drift externo sintético. A estratégia de saúde e recuperação ainda não foi escolhida; não adotar essa full sync como reconciliação até prova adicional.
+- No spike, a full sync nativa do Authentik 2026.8.3 terminou `done/info` sem corrigir drift sintético. O registry usa o reconciliador externo para atestar freshness e autorizar a retomada.
 - Testar isolamento de tenants, revogação concurrente com upload/review, egress/TLS, rotação de credencial SCIM e falha de DB/job.
 
 ## Referências

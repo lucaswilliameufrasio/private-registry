@@ -1,6 +1,13 @@
 # Modelo de ameaças inicial — Private Registry
 
-**Estado:** rascunho de fase 0. Identifica ativos, fronteiras e cenários prioritários; controles descritos como requisitos não são prova de implementação. Revisar junto dos ADRs, interfaces e testes de cada fase.
+**Estado:** modelo de trabalho, sem auditoria externa. A tabela de cenários da fase 0 registra a avaliação histórica. Para a entrega atual, considerar também as fronteiras abaixo.
+
+| Fronteira atual | Controle e evidência local | Risco residual para revisão independente |
+| --- | --- | --- |
+| Banco compartilhado e processos em hosts distintos | `serve` e a coleta destrutiva disputam uma reserva persistente no PostgreSQL. A perda da sessão não libera a reserva para outro `serve` ou outra coleta destrutiva; os testes de integração em `cmd/registry` cobrem a interrupção dos dois lados. | Uma operação interrompida pode exigir liberação manual. A reserva depende do WAL da mesma instalação e não coordena bancos distintos que compartilham o storage. |
+| Bucket de backup versus storage da instalação | A trava condicional serializa escritores. O ensaio em `cmd/registry/recovery_drill_integration_test.go` restaura depois de remover a origem e exige MFA para o usuário restaurado. | Verificar operações condicionais no provedor usado, proteção contra rollback do backup e custódia das chaves em host separado. Revogações posteriores ao snapshot precisam ser reaplicadas. |
+| Usuário autenticado versus repositório privado | Servidor e clientes já possuem rotas de publicação/download. Sessões, tokens, tickets temporários e referências OCI têm regras de acesso distintas. | Revisar isolamento entre workspaces em cada formato e duração do acesso após revogar grants ou emitir tickets. |
+| Integrações externas e subprocessos | Há políticas de destino por integração e testes locais. | Avaliar o processo inteiro, inclusive `pg_dump` e `pg_restore`; a configuração do cliente HTTP não limita um subprocesso. |
 
 ## Objetivo e escopo
 

@@ -6,7 +6,7 @@ set -euo pipefail
 root=/tmp/opencode/private-registry-mailpit
 version=v1.33.1
 mkdir -p "$root"
-if [[ ! -x "$root/mailpit" ]] || ! "$root/mailpit" version 2>/dev/null | grep -q "${version}"; then
+if [[ ! -x "$root/mailpit" ]] || ! "$root/mailpit" version --no-release-check 2>/dev/null | grep -q "${version}"; then
   [[ $(go env GOHOSTOS) == linux ]] || { echo 'Mailpit fixture requires Linux' >&2; exit 1; }
   case $(go env GOHOSTARCH) in
     amd64) checksum=84d7fe375ebef25df26758984dc0d5d5e17d8c0734cb2e77be7873b14ab51716 ;;
@@ -22,4 +22,4 @@ if [[ ! -x "$root/mailpit" ]] || ! "$root/mailpit" version 2>/dev/null | grep -q
   tar -xzf "$work/archive.tar.gz" -C "$work" mailpit
   install -m 0755 "$work/mailpit" "$root/mailpit"
 fi
-"$root/mailpit" version
+"$root/mailpit" version --no-release-check

@@ -87,6 +87,14 @@ func exerciseCargoReceiptUpgrade(t *testing.T, ctx context.Context, db *sql.DB, 
 	delete(old, "sql/sqlite/000048_job_dead_letter_code.sql")
 	delete(old, "sql/postgres/000047_email_failures.sql")
 	delete(old, "sql/postgres/000048_job_dead_letter_code.sql")
+	delete(old, "sql/sqlite/000049_hex_repository.sql")
+	delete(old, "sql/postgres/000049_hex_repository.sql")
+	delete(old, "sql/sqlite/000050_scim.sql")
+	delete(old, "sql/postgres/000050_scim.sql")
+	delete(old, "sql/sqlite/000051_object_operation_runs.sql")
+	delete(old, "sql/postgres/000051_object_operation_runs.sql")
+	delete(old, "sql/sqlite/000052_oci_referrers.sql")
+	delete(old, "sql/postgres/000052_oci_referrers.sql")
 	if report, err := migrateWithFS(ctx, db, cfg, old); err != nil || report.CurrentVersion != 21 {
 		t.Fatalf("prepare v21 fixture: %+v err=%v", report, err)
 	}
@@ -116,7 +124,7 @@ func exerciseCargoReceiptUpgrade(t *testing.T, ctx context.Context, db *sql.DB, 
 		}
 	}
 	report, err := Migrate(ctx, db, cfg)
-	if err != nil || report.CurrentVersion != 48 || len(report.AppliedVersions) != 27 || report.AppliedVersions[0] != 22 || report.AppliedVersions[1] != 23 || report.AppliedVersions[2] != 24 || report.AppliedVersions[3] != 25 || report.AppliedVersions[4] != 26 || report.AppliedVersions[5] != 27 || report.AppliedVersions[6] != 28 || report.AppliedVersions[7] != 29 || report.AppliedVersions[8] != 30 || report.AppliedVersions[9] != 31 || report.AppliedVersions[10] != 32 || report.AppliedVersions[11] != 33 || report.AppliedVersions[12] != 34 || report.AppliedVersions[13] != 35 || report.AppliedVersions[14] != 36 || report.AppliedVersions[15] != 37 || report.AppliedVersions[16] != 38 || report.AppliedVersions[17] != 39 || report.AppliedVersions[18] != 40 || report.AppliedVersions[19] != 41 || report.AppliedVersions[20] != 42 || report.AppliedVersions[21] != 43 || report.AppliedVersions[22] != 44 || report.AppliedVersions[23] != 45 || report.AppliedVersions[24] != 46 || report.AppliedVersions[25] != 47 || report.AppliedVersions[26] != 48 {
+	if err != nil || report.CurrentVersion != 52 || len(report.AppliedVersions) != 31 || report.AppliedVersions[0] != 22 || report.AppliedVersions[1] != 23 || report.AppliedVersions[2] != 24 || report.AppliedVersions[3] != 25 || report.AppliedVersions[4] != 26 || report.AppliedVersions[5] != 27 || report.AppliedVersions[6] != 28 || report.AppliedVersions[7] != 29 || report.AppliedVersions[8] != 30 || report.AppliedVersions[9] != 31 || report.AppliedVersions[10] != 32 || report.AppliedVersions[11] != 33 || report.AppliedVersions[12] != 34 || report.AppliedVersions[13] != 35 || report.AppliedVersions[14] != 36 || report.AppliedVersions[15] != 37 || report.AppliedVersions[16] != 38 || report.AppliedVersions[17] != 39 || report.AppliedVersions[18] != 40 || report.AppliedVersions[19] != 41 || report.AppliedVersions[20] != 42 || report.AppliedVersions[21] != 43 || report.AppliedVersions[22] != 44 || report.AppliedVersions[23] != 45 || report.AppliedVersions[24] != 46 || report.AppliedVersions[25] != 47 || report.AppliedVersions[26] != 48 || report.AppliedVersions[27] != 49 || report.AppliedVersions[28] != 50 || report.AppliedVersions[29] != 51 || report.AppliedVersions[30] != 52 {
 		t.Fatalf("upgrade to v30: %+v err=%v", report, err)
 	}
 	if err := VerifyCurrent(ctx, db, cfg.DatabaseDriver, report.InstallationID); err != nil {

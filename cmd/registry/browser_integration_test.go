@@ -3,9 +3,16 @@
 package main
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/tls"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -16,14 +23,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"private-registry/internal/backup"
 	"private-registry/internal/bootstrap"
 	"private-registry/internal/config"
 	"private-registry/internal/database"
+	"private-registry/internal/jobs"
 )
 
 // TestWebInterfaceInARealBrowser runs the serve command behind TLS and drives
@@ -72,6 +80,9 @@ func TestWebInterfaceInARealBrowser(t *testing.T) {
 	t.Setenv("REGISTRY_TRUSTED_PROXIES", "127.0.0.1")
 	t.Setenv("REGISTRY_LISTEN_ADDRESS", address)
 	t.Setenv("REGISTRY_EXPERIMENTAL_NPM", "true")
+	t.Setenv("REGISTRY_EXPERIMENTAL_CARGO", "true")
+	t.Setenv("REGISTRY_EXPERIMENTAL_PUB", "true")
+	t.Setenv("REGISTRY_EXPERIMENTAL_OCI", "true")
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	box, smtpAddress := startMailpit(t, ctx)
@@ -99,6 +110,7 @@ func TestWebInterfaceInARealBrowser(t *testing.T) {
 	if _, err := bootstrap.CreateFirstAdmin(ctx, db, config.SQLite, bootstrap.AdminInput{LoginName: "browser.admin", DisplayName: "Browser Admin", Email: "browser@example.invalid", Password: []byte(password), OperatorLabel: "browser-test"}); err != nil {
 		t.Fatal(err)
 	}
+	seedBrowserMaintenanceJobs(t, ctx, db)
 	_ = db.Close()
 	serverCtx, stop := context.WithCancel(ctx)
 	result := make(chan error, 1)
@@ -129,8 +141,9 @@ func TestWebInterfaceInARealBrowser(t *testing.T) {
 	}
 	_, debugPort, _ := net.SplitHostPort(debugListener.Addr().String())
 	_ = debugListener.Close()
-	browser := exec.CommandContext(ctx, chromium, "--headless=new", "--no-sandbox", "--disable-gpu", "--no-first-run", "--ignore-certificate-errors",
-		"--host-resolver-rules=MAP registry.localhost 127.0.0.1,MAP assets.localhost 127.0.0.1", "--remote-debugging-port="+debugPort, "--user-data-dir="+filepath.Join(root, "chromium"), "about:blank")
+	browser := exec.CommandContext(ctx, chromium, "--headless=new", "--no-sandbox", "--disable-gpu", "--no-first-run", "--disable-background-networking", "--ignore-certificate-errors",
+		"--no-proxy-server", "--host-resolver-rules=MAP registry.localhost 127.0.0.1,MAP assets.localhost 127.0.0.1,MAP * ~NOTFOUND",
+		"--remote-debugging-port="+debugPort, "--user-data-dir="+filepath.Join(root, "chromium"), "about:blank")
 	browser.Stderr = io.Discard
 	if err := browser.Start(); err != nil {
 		t.Fatal(err)
@@ -155,11 +168,85 @@ func TestWebInterfaceInARealBrowser(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	journey := exec.CommandContext(ctx, "node", script, debugPort, origin, "browser.admin", password, box.api)
+	journey := exec.CommandContext(ctx, "node", script, debugPort, origin, "browser.admin", password, box.api, root,
+		browserNPMPublication(t, "1.0.0"), browserNPMPublication(t, "2.0.0"),
+		base64.StdEncoding.EncodeToString(browserArchive(t, "browser_crate-1.0.0/Cargo.toml", []byte("[package]\nname = \"browser_crate\"\nversion = \"1.0.0\"\n"))),
+		base64.StdEncoding.EncodeToString(browserArchive(t, "pubspec.yaml", []byte("name: browser_package\nversion: 1.0.0\n"))))
 	output, err := journey.CombinedOutput()
 	t.Logf("browser journey output:\n%s", output)
 	if err != nil || !strings.Contains(string(output), "browser journey passed") {
 		t.Fatalf("browser journey failed: %v", err)
 	}
-	_ = strconv.Itoa
+}
+
+func seedBrowserMaintenanceJobs(t *testing.T, ctx context.Context, db *sql.DB) {
+	t.Helper()
+	queue, err := jobs.New(db, config.SQLite)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	if _, err := queue.Enqueue(ctx, "browser-recovery", "expire-go-uploads", `{}`, 1, now, now); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if count, err := backup.HoldRestoredJobs(ctx, tx, config.SQLite, now); err != nil || count != 1 {
+		t.Fatalf("hold restored jobs: count=%d, err=%v", count, err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	id, err := queue.Enqueue(ctx, "browser-dead", "expire-generic-uploads", `{}`, 1, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := queue.Claim(ctx, "expire-generic-uploads", now, time.Minute)
+	if err != nil || claimed.ID != id {
+		t.Fatalf("claim browser job: %v", err)
+	}
+	if err := queue.Finish(ctx, id, claimed.LeaseToken, false, now, now); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func browserNPMPublication(t *testing.T, version string) string {
+	t.Helper()
+	const name = "@fixture/browser"
+	manifest := fmt.Appendf(nil, `{"name":%q,"version":%q}`, name, version)
+	content := browserArchive(t, "package/package.json", manifest)
+	document, err := json.Marshal(map[string]any{
+		"_id": name, "name": name,
+		"versions": map[string]json.RawMessage{version: manifest},
+		"_attachments": map[string]any{"browser.tgz": map[string]any{
+			"data": base64.StdEncoding.EncodeToString(content), "length": len(content),
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(document)
+}
+
+func browserArchive(t *testing.T, name string, manifest []byte) []byte {
+	t.Helper()
+	var content bytes.Buffer
+	compressed := gzip.NewWriter(&content)
+	archive := tar.NewWriter(compressed)
+	if err := archive.WriteHeader(&tar.Header{Name: name, Mode: 0o600, Size: int64(len(manifest))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := archive.Write(manifest); err != nil {
+		t.Fatal(err)
+	}
+	if err := archive.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := compressed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return content.Bytes()
 }

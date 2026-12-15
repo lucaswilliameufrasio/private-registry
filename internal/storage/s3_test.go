@@ -34,6 +34,35 @@ func (f s3RoundTripper) RoundTrip(request *http.Request) (*http.Response, error)
 	return f(request)
 }
 
+func TestS3DeleteSurfacesUncertainResponseWithoutRetry(t *testing.T) {
+	attempts := 0
+	client := s3.NewFromConfig(aws.Config{
+		Region:      "synthetic-region",
+		Credentials: credentials.NewStaticCredentialsProvider("test", "test", ""),
+		HTTPClient: &http.Client{Transport: s3RoundTripper(func(request *http.Request) (*http.Response, error) {
+			attempts++
+			if attempts == 1 {
+				return &http.Response{StatusCode: http.StatusInternalServerError, Body: http.NoBody, Request: request}, nil
+			}
+			return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody, Request: request}, nil
+		})},
+	}, func(options *s3.Options) {
+		options.BaseEndpoint = aws.String("https://fixture.invalid")
+		options.UsePathStyle = true
+	})
+	driver, err := NewS3(client, "synthetic-bucket", "", filepath.Join(t.TempDir(), "staging"), 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	hash := sha256.Sum256([]byte("synthetic object"))
+	key := ObjectKey{WorkspaceID: uuid.NewString(), SHA256: hex.EncodeToString(hash[:])}
+	if err := driver.Delete(ctx, key); err == nil || attempts != 1 {
+		t.Fatalf("uncertain deletion: attempts=%d err=%v", attempts, err)
+	}
+}
+
 func TestS3RejectsRemoteBodyCloseFailure(t *testing.T) {
 	payload := []byte("synthetic object")
 	hash := sha256.Sum256(payload)
