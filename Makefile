@@ -53,16 +53,32 @@ setup-mailpit:
 check-hex:
 	bash scripts/check-hex.sh
 
+# The release gate keeps its defaults: three rounds, one package at a time.
+# Both are overridable for local work, e.g. `make test-integration INTEGRATION_ROUNDS=1`.
+INTEGRATION_ROUNDS ?= 3
+INTEGRATION_P ?= 1
+
 test-integration: setup-floci setup-postgres setup-oci setup-authentik setup-mailpit check-hex
-	@for round in 1 2 3; do \
-		echo "Integration round $$round/3"; \
-		CGO_ENABLED=0 go test -p=1 -timeout=20m -tags=integration -count=1 ./... || exit 1; \
+	@for round in $$(seq 1 $(INTEGRATION_ROUNDS)); do \
+		echo "Integration round $$round/$(INTEGRATION_ROUNDS)"; \
+		CGO_ENABLED=0 go test -p=$(INTEGRATION_P) -timeout=20m -tags=integration -count=1 ./... || exit 1; \
 	done
 
 race: setup-floci setup-postgres setup-oci setup-authentik setup-mailpit check-hex
 	go test -p=1 -race -timeout=20m -tags=integration -count=1 ./...
 
 verify: build format-check lint test test-integration race
+
+# verify-fast is the pre-merge loop: everything cheap on the whole tree, then
+# one race-enabled integration pass, only on the packages the change can affect
+# (see scripts/changed-packages.sh; shared fixtures and build files widen it to
+# everything). It does NOT replace verify-release, which stays the release gate.
+.PHONY: verify-fast
+verify-fast: build format-check lint test setup-floci setup-postgres setup-oci setup-authentik setup-mailpit check-hex
+	@packages=$$(bash scripts/changed-packages.sh); \
+	if [ -z "$$packages" ]; then echo "verify-fast: no Go package affected"; exit 0; fi; \
+	echo "verify-fast: $$(echo "$$packages" | wc -l) affected package(s)"; \
+	go test -p=$(INTEGRATION_P) -race -timeout=20m -tags=integration -count=1 $$packages
 
 .PHONY: verify-release
 verify-release:
