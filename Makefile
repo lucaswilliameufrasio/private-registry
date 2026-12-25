@@ -73,12 +73,13 @@ verify: build format-check lint test test-integration race
 # one race-enabled integration pass, only on the packages the change can affect
 # (see scripts/changed-packages.sh; shared fixtures and build files widen it to
 # everything). It does NOT replace verify-release, which stays the release gate.
+FAST_P ?= 4
 .PHONY: verify-fast
 verify-fast: build format-check lint test setup-floci setup-postgres setup-oci setup-authentik setup-mailpit check-hex
 	@packages=$$(bash scripts/changed-packages.sh); \
 	if [ -z "$$packages" ]; then echo "verify-fast: no Go package affected"; exit 0; fi; \
 	echo "verify-fast: $$(echo "$$packages" | wc -l) affected package(s)"; \
-	go test -p=$(INTEGRATION_P) -race -timeout=20m -tags=integration -count=1 $$packages
+	go test -p=$(FAST_P) -race -timeout=20m -tags=integration -count=1 $$packages
 
 .PHONY: verify-release
 verify-release:
