@@ -17,6 +17,8 @@ var (
 // BeginObjectRun records an exclusive reservation before any publication or
 // physical collection can start. The row survives loss of the lock session.
 func (l *Lock) BeginObjectRun(ctx context.Context, operation string) (uuid.UUID, error) {
+	l.queries.Lock()
+	defer l.queries.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
 	defer cancel()
 	id := uuid.New()
@@ -54,6 +56,8 @@ func (l *Lock) ReleaseStoppedObjectRun(ctx context.Context, id uuid.UUID) error 
 }
 
 func (l *Lock) finishObjectRun(ctx context.Context, id uuid.UUID, outcome string) error {
+	l.queries.Lock()
+	defer l.queries.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
 	defer cancel()
 	var finished uuid.UUID
