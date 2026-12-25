@@ -14,9 +14,10 @@ import (
 // runCargoCredential implements Cargo's credential-provider protocol (v1).
 // The registry issues separate read and write tokens, so the provider answers
 // `read` with the read token and `publish`/`yank`/`unyank` with the write
-// token. Tokens are read from files on every request and Cargo is told never
-// to cache them; login and logout are refused because tokens are issued and
-// revoked through the registry API.
+// token. Tokens are read on every request, from files or, with -keychain, from
+// the operating system's credential store, and Cargo is told never to cache
+// them. `cargo login` and `cargo logout` only manage the local -keychain
+// entries: tokens are issued and revoked through the registry API.
 //
 // Cargo starts the provider as `registryctl --cargo-plugin` and sends the
 // arguments configured in credential-alias inside every request, so one
@@ -27,6 +28,9 @@ import (
 //	[registries.private]
 //	index = "sparse+https://HOST/cargo/WORKSPACE/REPOSITORY/index/"
 //	credential-provider = "private-registry"
+//
+// With -keychain in place of both token files, `cargo login` stores each token
+// and the token's own prefix decides whether it is the read or the write one.
 func runCargoCredential(in io.Reader, out io.Writer) error {
 	if in == nil || out == nil {
 		return errors.New("credential provider streams are required")
@@ -61,6 +65,7 @@ func cargoCredentialResponse(line []byte) map[string]any {
 		Version   int      `json:"v"`
 		Kind      string   `json:"kind"`
 		Operation string   `json:"operation"`
+		Token     string   `json:"token"`
 		Args      []string `json:"args"`
 		Registry  struct {
 			IndexURL string `json:"index-url"`
@@ -74,27 +79,51 @@ func cargoCredentialResponse(line []byte) map[string]any {
 	index := flags.String("index", "", "exact registry index URL these token files belong to")
 	readFile := flags.String("read-token-file", "", "file holding the personal read token")
 	writeFile := flags.String("write-token-file", "", "file holding the Cargo write token")
-	if err := flags.Parse(request.Args); err != nil || flags.NArg() != 0 || *index == "" || (*readFile == "" && *writeFile == "") {
-		return refuse("other", "credential-alias must pass -index and -read-token-file and/or -write-token-file")
+	keychain := flags.Bool("keychain", false, "keep the tokens in the operating system's credential store")
+	err := flags.Parse(request.Args)
+	files := *readFile != "" || *writeFile != ""
+	if err != nil || flags.NArg() != 0 || *index == "" || files == *keychain {
+		return refuse("other", "credential-alias must pass -index and either -keychain or -read-token-file and/or -write-token-file")
 	}
 	// A token is only ever released for the index it was configured for:
 	// reusing the alias for another registry yields nothing.
 	if request.Registry.IndexURL != *index {
 		return refuse("url-not-supported", "")
 	}
-	path := ""
+	if *keychain && request.Kind == "login" {
+		if err := storeKeychainToken(*index, request.Token); err != nil {
+			return refuse("other", err.Error())
+		}
+		return map[string]any{"Ok": map[string]string{"kind": "login"}}
+	}
+	if *keychain && request.Kind == "logout" {
+		if err := deleteKeychainTokens(*index); err != nil {
+			return refuse("other", err.Error())
+		}
+		return map[string]any{"Ok": map[string]string{"kind": "logout"}}
+	}
+	path, slot := "", ""
 	if request.Kind == "get" {
 		switch request.Operation {
 		case "read":
-			path = *readFile
+			path, slot = *readFile, readSlot
 		case "publish", "yank", "unyank":
-			path = *writeFile
+			path, slot = *writeFile, writeSlot
 		}
 	}
-	if path == "" {
+	if slot == "" || (path == "" && !*keychain) {
 		return refuse("operation-not-supported", "")
 	}
-	token, err := readTokenFile(path)
+	var token string
+	if *keychain {
+		token, err = readKeychainToken(*index, slot)
+		// Only a confirmed absence may let Cargo try another provider.
+		if err != nil && !errors.Is(err, errNoKeychainToken) {
+			return refuse("other", err.Error())
+		}
+	} else {
+		token, err = readTokenFile(path)
+	}
 	if err != nil {
 		return refuse("not-found", "")
 	}
@@ -116,8 +145,12 @@ func readTokenFile(path string) (string, error) {
 		return "", errors.New("token file is unavailable")
 	}
 	token := strings.TrimSuffix(strings.TrimSuffix(string(contents), "\n"), "\r")
-	if token == "" || strings.ContainsAny(token, " \t\r\n\x00") {
+	if !validTokenText(token) {
 		return "", errors.New("token file is malformed")
 	}
 	return token, nil
+}
+
+func validTokenText(token string) bool {
+	return token != "" && !strings.ContainsAny(token, " \t\r\n\x00")
 }
