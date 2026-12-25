@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"sync"
 	"time"
 
 	"private-registry/internal/config"
@@ -23,8 +24,13 @@ var (
 )
 
 type Lock struct {
-	db   *sql.DB
-	conn *sql.Conn
+	db *sql.DB
+	// queries serializes use of conn. sql.Conn allows overlapping calls, but
+	// the driver keeps one result reader per session, so they corrupt each
+	// other. Take it before starting a query deadline.
+	queries sync.Mutex
+	conn    *sql.Conn
+
 	loss context.Context
 	stop chan struct{}
 	done chan struct{}
@@ -87,15 +93,20 @@ func (l *Lock) monitor(reportLoss context.CancelCauseFunc) {
 		case <-l.stop:
 			return
 		case <-ticker.C:
-			ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
-			held := holdsServeLock(ctx, l.conn)
-			cancel()
-			if !held {
+			if !l.held() {
 				reportLoss(ErrLost)
 				return
 			}
 		}
 	}
+}
+
+func (l *Lock) held() bool {
+	l.queries.Lock()
+	defer l.queries.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
+	defer cancel()
+	return holdsServeLock(ctx, l.conn)
 }
 
 func holdsServeLock(ctx context.Context, conn *sql.Conn) bool {
