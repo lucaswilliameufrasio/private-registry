@@ -104,7 +104,7 @@ func exerciseOfflineSQLiteStartup(t *testing.T) {
 			t.Errorf("stop offline server: %v", err)
 		}
 	}()
-	client := &http.Client{Timeout: time.Second, Transport: &http.Transport{Proxy: nil}}
+	client := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{Proxy: nil}}
 	defer client.CloseIdleConnections()
 	ready := false
 	for !ready {

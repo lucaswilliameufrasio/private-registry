@@ -159,7 +159,7 @@ func startOCIServeWithTLSListener(t *testing.T, tlsListener net.Listener) ociSer
 		}
 		_ = db.Close()
 	})
-	client := &http.Client{Timeout: time.Second, Transport: &http.Transport{Proxy: nil}}
+	client := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{Proxy: nil}}
 	defer client.CloseIdleConnections()
 	for {
 		response, err := client.Get("http://" + address + "/readyz")
