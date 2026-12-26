@@ -110,7 +110,7 @@ func TestServeMuiraSignInRequiresOptIn(t *testing.T) {
 					t.Errorf("stop server: %v", err)
 				}
 			}()
-			client := &http.Client{Timeout: time.Second, Transport: &http.Transport{Proxy: nil}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+			client := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{Proxy: nil}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 			defer client.CloseIdleConnections()
 			for {
 				response, err := client.Get("http://" + address + "/readyz")

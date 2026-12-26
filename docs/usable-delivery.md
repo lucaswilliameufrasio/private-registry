@@ -248,6 +248,14 @@ credential-provider = "private-registry"
 
 Os arquivos de token precisam ser `0600`. O provider só entrega token para o índice configurado e nunca permite cache pelo Cargo.
 
+Para guardar os tokens no cofre do sistema em vez de arquivos, troque as duas opções `-…-token-file` por `-keychain` e faça um login para cada token. O prefixo do token define o uso:
+
+```bash
+read -rs TOKEN && printf '%s\n' "$TOKEN" | cargo login --registry private; unset TOKEN
+```
+
+O token precisa vir pela entrada padrão, como acima. `cargo logout --registry private` apaga as entradas locais, mas não revoga os tokens. Testado só com GNOME Keyring; detalhes e limites no [ADR 0055](adr/0055-cargo-token-keychain.md).
+
 ### npm
 
 ```ini

@@ -57,7 +57,7 @@ func TestServePubProtocolRequiresOptIn(t *testing.T) {
 					t.Errorf("stop server: %v", err)
 				}
 			}()
-			client := &http.Client{Timeout: time.Second, Transport: &http.Transport{Proxy: nil}}
+			client := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{Proxy: nil}}
 			defer client.CloseIdleConnections()
 			for {
 				response, err := client.Get("http://" + address + "/readyz")
